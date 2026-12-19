@@ -1,0 +1,394 @@
+use super::*;
+use crate::runtime::RendererScreencastPaintSession;
+use moli_layout::{LayoutFlushReason, LayoutPassRequest, PaintCaptureRequest, PaintSnapshot};
+
+fn paint(
+    vm: &mut StandaloneScriptVmHarness,
+    session: &RendererScreencastPaintSession,
+) -> PaintSnapshot {
+    let host = vm.context_host_weak_for_test().upgrade().unwrap();
+    let document = host.borrow().document_handle();
+    let viewport = host.borrow().layout_viewport_for_document(document);
+    vm.paint_current_screen_layout(
+        Some(session),
+        viewport,
+        PaintCaptureRequest::viewport(),
+        LayoutFlushReason::RenderingOpportunity,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn check_fresh_paint(vm: &StandaloneScriptVmHarness, snapshot: &PaintSnapshot, edit: &str) {
+    let host = vm.context_host_weak_for_test().upgrade().unwrap();
+    let host = host.borrow();
+    let document = host.document_handle();
+    let viewport = host.layout_viewport_for_document(document);
+    let fresh = host
+        .build_layout_pass_for_document(
+            document,
+            LayoutPassRequest::with_paint(viewport, LayoutFlushReason::Screenshot),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(snapshot), fresh.paint_snapshot(), "{edit}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_hover_controls_repaint_anonymous_text_and_keep_transition_timing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut vm = realtime_vm(
+                r#"<!doctype html><style>
+                    body { margin:0; height:2000px }
+                    a { display:flex; height:40px; width:160px; color:black;
+                        background:white; font:16px/40px monospace }
+                    a:hover { color:blue; background:lime }
+                    #grid { display:grid }
+                    .button { transition:color 80ms, background-color 80ms }
+                    .button:hover { transition-duration:80ms }
+                    #resize:hover { width:210px }
+                </style><a id=tag>plain text</a><a id=grid>grid text</a>
+                <a class=button id=action><span>Action</span></a>
+                <a class=button id=resize>Resize</a>"#,
+            );
+            let host = vm.context_host_weak_for_test().upgrade().unwrap();
+            // The retained and fresh paints compare the same transition sample.
+            let _sample = vm.enter_animation_task_time(false);
+            let session = RendererScreencastPaintSession::default();
+            paint(&mut vm, &session);
+            for (scroll, expected) in [
+                (0, "tag"),
+                (40, "grid"),
+                (80, "action"),
+                (0, "tag"),
+                (120, "resize"),
+            ] {
+                let builds = vm.layout_pass_observability_for_test().1;
+                vm.eval(&format!("scrollTo(0,{scroll})")).unwrap();
+                let hit = vm.mouse_input_surface_hit(10., 20., "mousemove").unwrap();
+                assert!(host.borrow_mut().set_hovered_element_for_input(hit.target));
+                assert_eq!(
+                    vm.eval("getComputedStyle(action).transitionDuration")
+                        .unwrap(),
+                    if expected == "action" {
+                        "0.08s"
+                    } else {
+                        "0.08s, 0.08s"
+                    }
+                );
+                let snapshot = paint(&mut vm, &session);
+                assert_eq!(
+                    vm.layout_pass_observability_for_test().1,
+                    builds + u64::from(expected == "resize"),
+                    "{expected}"
+                );
+                assert_eq!(
+                    vm.eval("document.querySelector('a:hover').id").unwrap(),
+                    expected
+                );
+                if expected != "resize" {
+                    assert_eq!(
+                        vm.eval("document.getElementById('resize').offsetWidth")
+                            .unwrap(),
+                        "210"
+                    );
+                }
+                check_fresh_paint(&vm, &snapshot, expected);
+            }
+        })
+        .await;
+}
+
+#[test]
+fn realtime_hover_controls_popover_keeps_local_damage_and_refreshes_dependent_siblings() {
+    let mut vm = realtime_vm(
+        r#"<!doctype html><style>
+            #tip { position:absolute; width:90px; height:20px; padding:0; border:0 }
+            #sibling { width:30px }
+            #tip:popover-open + #sibling { width:60px }
+        </style>
+        <section><div><p>unrelated</p><p>content</p></div></section>
+        <span popover id=tip>Hint</span><div id=sibling></div>"#,
+    );
+    let read = "String([tip.getBoundingClientRect().width,sibling.getBoundingClientRect().width])";
+    assert_eq!(vm.eval(read).unwrap(), "0,30");
+    for (change, expected) in [
+        ("tip.showPopover()", "90,60"),
+        ("tip.hidePopover()", "0,30"),
+    ] {
+        assert_eq!(vm.eval(&format!("{change}; {read}")).unwrap(), expected);
+        let metrics = vm.layout_pass_observability_for_test().3.unwrap();
+        assert!(metrics.pruned_source_count > 0, "{change}: {metrics:?}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_hover_controls_respect_float_formatting_boundaries() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (outside, isolated) in [
+                (r#"<img alt="missing" src="data:image/png;base64,AAAA">"#, true),
+                ("<aside style='display:flow-root'><i></i>wrapped text</aside>", true),
+                ("<aside><i></i>wrapped text</aside>", false),
+            ] {
+                let mut vm = realtime_vm(&format!(
+                    r#"<!doctype html><style>
+                        nav {{ display:flex }}
+                        a {{ display:inline-flex; height:30px }}
+                        #tip {{ position:absolute; width:90px; height:20px; padding:0; border:0 }}
+                        aside {{ width:100px }}
+                        i {{ float:left; width:40px; height:35px; background:red }}
+                    </style><nav><div><a><span>Action</span></a><span popover id=tip>Help</span></div></nav>
+                    {outside}<footer><p>unchanged content</p><p>another line</p></footer>"#
+                ));
+                let session = RendererScreencastPaintSession::default();
+                paint(&mut vm, &session);
+                for (edit, width) in [
+                    ("tip.showPopover()", "90"),
+                    ("tip.hidePopover()", "0"),
+                    ("tip.showPopover()", "90"),
+                ] {
+                    let script = format!("{edit}; tip.getBoundingClientRect().width");
+                    assert_eq!(vm.eval(&script).unwrap(), width);
+                    let snapshot = paint(&mut vm, &session);
+                    let metrics = vm.layout_pass_observability_for_test().3.unwrap();
+                    assert_eq!(
+                        metrics.retained_numeric_layout_hits > 0,
+                        isolated,
+                        "{outside} {edit} {metrics:?}"
+                    );
+                    check_fresh_paint(&vm, &snapshot, edit);
+                }
+            }
+        }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_hover_controls_repeated_popover_geometry_and_paint_match_fresh() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut vm = realtime_vm(
+                r#"<!doctype html><style>
+                    body { margin:0; height:2000px }
+                    ul { display:flex; list-style:none; margin:0; padding:0 }
+                    a { display:inline-flex; height:30px; background:white;
+                        transition:color 80ms, background-color 80ms }
+                    a:hover { background:lime; transition-duration:80ms }
+                    #tip { position:absolute; margin:0; top:40px; left:20px;
+                        width:90px; height:20px; padding:0; border:0 }
+                    table { width:500px; table-layout:fixed; border-spacing:0 }
+                    td { border:1px solid }
+                    #collapsed { border-collapse:collapse }
+                    #collapsed td { border:3px solid purple }
+                    #other { display:grid; grid-template-columns:45px 60px }
+                </style><ul><li><a id=link><span>Action</span></a><span id=tip popover>Hint</span></li></ul>
+                <table><tr><td>Keep this line</td><td>and this</td></tr>
+                <tr><td colspan=2>Another line</td></tr></table>
+                <table id=collapsed><tr><td>Keep full borders</td></tr></table>
+                <div id=other><div>grid</div><div>tracks</div></div>"#,
+            );
+            let host = vm.context_host_weak_for_test().upgrade().unwrap();
+            // The retained and fresh paints compare the same transition sample.
+            let _sample = vm.enter_animation_task_time(false);
+            let session = RendererScreencastPaintSession::default();
+            paint(&mut vm, &session);
+            let initial = vm.layout_pass_observability_for_test().3.unwrap().box_count;
+            let table_height = "collapsed.getBoundingClientRect().height";
+            let height = vm.eval(table_height).unwrap();
+            for step in 0..3 {
+                for (hover, edit, width) in [
+                    (true, "tip.showPopover()", 90),
+                    (true, "tip.style.top = (55+scrollY)+'px'", 90),
+                    (false, "tip.hidePopover()", 0),
+                ] {
+                    let x = if hover { 5. } else { 190. };
+                    let hit = vm.mouse_input_surface_hit(x, 5., "mousemove").unwrap();
+                    host.borrow_mut().set_hovered_element_for_input(hit.target);
+                    let script = format!(
+                        "scrollTo(0,{step}); {edit}; tip.getBoundingClientRect().width"
+                    );
+                    let value = vm.eval(&script).unwrap();
+                    if edit.starts_with("tip.style") {
+                        assert_eq!(vm.eval("tip.getBoundingClientRect().top").unwrap(), "55");
+                    }
+                    assert_eq!(value, width.to_string());
+                    assert_eq!(vm.eval(table_height).unwrap(), height, "{step} {edit}");
+                    let snapshot = paint(&mut vm, &session);
+                    let metrics = vm.layout_pass_observability_for_test().3.unwrap();
+                    assert!(
+                        metrics.retained_numeric_layout_hits > 0,
+                        "{step} {edit} {metrics:?}"
+                    );
+                    if width == 0 {
+                        assert_eq!(metrics.box_count, initial);
+                    }
+                    check_fresh_paint(&vm, &snapshot, edit);
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scrolling_a_link_under_the_pointer_repaints_its_offset_underline() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut vm = realtime_vm(
+                r#"<!doctype html><style>
+                    body { margin:0; height:2000px; font:16px/40px monospace }
+                    a { text-decoration:none; text-underline-offset:.05rem }
+                    a:hover { text-decoration:underline }
+                    #raised { text-underline-offset:-.2em }
+                </style><div><a href="/">Website</a></div>
+                <div><a id=raised href="/">Raised</a></div>"#,
+            );
+            let host = vm.context_host_weak_for_test().upgrade().unwrap();
+            let session = RendererScreencastPaintSession::default();
+            paint(&mut vm, &session);
+            for scroll in [0, 40, 80, 40, 0, 80] {
+                let builds = vm.layout_pass_observability_for_test().1;
+                let edit = format!("scrollTo(0,{scroll})");
+                vm.eval(&edit).unwrap();
+                let hit = vm.mouse_input_surface_hit(10., 20., "mousemove").unwrap();
+                host.borrow_mut().set_stationary_hover(hit.hover_source());
+                let snapshot = paint(&mut vm, &session);
+                assert_eq!(vm.layout_pass_observability_for_test().1, builds, "{edit}");
+                assert_eq!(
+                    snapshot.fragments.iter().any(|fragment| matches!(
+                        fragment,
+                        moli_layout::PaintFragment::TextDecoration(_)
+                    )),
+                    scroll != 80,
+                    "{edit}"
+                );
+                check_fresh_paint(&vm, &snapshot, &edit);
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_hover_controls_diff_decoration_and_timing_together() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut vm = realtime_vm(
+                r#"<!doctype html><style>
+                    body { margin:0 }
+                    a { display:block; width:160px; height:40px; font:16px/40px monospace;
+                        transition:color 80ms, background-color 80ms }
+                    a:hover { transition-duration:80ms; text-decoration:underline; color:blue }
+                    #move { transform:translateX(0) }
+                    #move:hover { transform:translateX(40px) }
+                    #resize:hover { width:210px }
+                    #remove:hover { display:none }
+                </style><a id=plain>Plain</a><a id=move>Move</a>
+                <a id=resize>Resize</a><a id=remove>Remove</a>"#,
+            );
+            let host = vm.context_host_weak_for_test().upgrade().unwrap();
+            // The retained and fresh paints compare the same transition sample.
+            let _sample = vm.enter_animation_task_time(false);
+            let session = RendererScreencastPaintSession::default();
+            paint(&mut vm, &session);
+            for (y, id, rect, relayout) in [
+                (20., "plain", "0,160", false),
+                (60., "move", "40,160", false),
+                (20., "plain", "0,160", false),
+                (100., "resize", "0,210", true),
+                (140., "remove", "0,0", true),
+            ] {
+                let builds = vm.layout_pass_observability_for_test().1;
+                let hit = vm.mouse_input_surface_hit(10., y, "mousemove").unwrap();
+                assert!(host.borrow_mut().set_hovered_element_for_input(hit.target));
+                let snapshot = paint(&mut vm, &session);
+                assert_eq!(
+                    vm.layout_pass_observability_for_test().1,
+                    builds + u64::from(relayout),
+                    "{id}"
+                );
+                assert_eq!(
+                    vm.eval(&format!("(()=>{{const a=document.getElementById('{id}'),r=a.getBoundingClientRect(),s=getComputedStyle(a);return [r.x,r.width,s.transitionDuration,s.textDecorationLine].join(',')}})()")).unwrap(),
+                    format!("{rect},0.08s,underline")
+                );
+                check_fresh_paint(&vm, &snapshot, id);
+            }
+        }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_hover_controls_reuse_settled_popover_styles_after_scrolling() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut vm = realtime_vm(
+                r#"<!doctype html><style>
+                    body { margin:0; height:2000px }
+                    #tip { position:absolute; inset:50px auto auto 0; margin:0;
+                           width:90px; height:20px; padding:0; border:0 }
+                    #peer { width:30px }
+                    #tip:popover-open + #peer { width:60px }
+                </style><span id=tip popover=manual>Hint</span><div id=peer></div>"#,
+            );
+            let session = RendererScreencastPaintSession::default();
+            vm.eval("tip.showPopover()").unwrap();
+            paint(&mut vm, &session);
+            let builds = vm.layout_pass_observability_for_test().1;
+            let read =
+                "String([tip.getBoundingClientRect().top,peer.getBoundingClientRect().width])";
+            let edit = "scrollTo(0,12); tip.hidePopover(); tip.showPopover()";
+            assert_eq!(vm.eval(&format!("{edit}; {read}")).unwrap(), "38,60");
+            let snapshot = paint(&mut vm, &session);
+            assert_eq!(vm.layout_pass_observability_for_test().1, builds);
+            check_fresh_paint(&vm, &snapshot, edit);
+
+            // An intervening geometry read must observe the intermediate state.
+            let both = format!(
+                "tip.hidePopover(); let hidden={read}; tip.showPopover(); hidden+','+{read}"
+            );
+            assert_eq!(vm.eval(&both).unwrap(), "0,30,38,60");
+            let edit = "tip.hidePopover(); tip.textContent='Other'; tip.showPopover()";
+            vm.eval(edit).unwrap();
+            let snapshot = paint(&mut vm, &session);
+            check_fresh_paint(&vm, &snapshot, edit);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn realtime_hover_controls_reposition_generated_content_without_rebuilding_the_document() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for after in [
+                r#"content:"?""#,
+                r#"content:"";position:absolute;top:-3px;left:8px;width:6px;height:6px;background:black"#,
+            ] {
+                let html = r#"<!doctype html><style>
+                    body { margin:0 }
+                    nav { display:flex }
+                    a { display:inline-flex; height:30px }
+                    #tip { position:absolute; margin:0; left:10px; top:44px;
+                        width:144px; height:24px; padding:0; border:0; background:orange; z-index:5 }
+                    #tip::before { content:"!" }
+                    #tip::after { AFTER }
+                    #tip.styled::before { color:purple; font-weight:bold }
+                    #tip.changed::before { content:"more"; color:blue }
+                    </style><nav><div><a><span>Action</span></a><span id=tip popover=manual>Help</span></div></nav>
+                    <p>Unchanged sibling</p>"#.replace("AFTER", after);
+                let mut vm = realtime_vm(&html);
+                let session = RendererScreencastPaintSession::default();
+                paint(&mut vm, &session);
+                vm.eval("tip.showPopover(); tip.getBoundingClientRect().height").unwrap();
+                for y in [88, 44, 128] {
+                    let script = format!("tip.style.top='{y}px'; [tip.getBoundingClientRect().top, document.elementFromPoint(16,{y}+3).id].join(',')");
+                    assert_eq!(vm.eval(&script).unwrap(), format!("{y},tip"));
+                    assert!(vm.layout_pass_observability_for_test().3.unwrap().reused_overflow_projection);
+                    let snapshot = paint(&mut vm, &session);
+                    check_fresh_paint(&vm, &snapshot, "move with generated content");
+                }
+                for edit in ["tip.className='styled'", "tip.className='changed'", "tip.className=''", "tip.hidePopover()"] {
+                    vm.eval(edit).unwrap();
+                    let snapshot = paint(&mut vm, &session);
+                    check_fresh_paint(&vm, &snapshot, edit);
+                }
+            }
+        }).await;
+}

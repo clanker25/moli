@@ -1,0 +1,16 @@
+[package]
+name = "moli-headless"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = true
+
+[dependencies]
+anyhow = "1"
+moli-core = { path = "../moli-core", default-features = true }
+moli-fetch = { path = "../moli-fetch" }
+tempfile = "3"
+tokio = { version = "1.51.0", features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

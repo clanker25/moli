@@ -1,0 +1,1084 @@
+use super::*;
+use crate::webidl_iterator::{
+    MaplikeWebIdlIteratorMethod, call_maplike_webidl_for_each, new_maplike_webidl_iterator,
+};
+
+use style::stylesheets::{
+    PropertyRule,
+    font_feature_values_rule::{FFVDeclaration, FontFeatureValuesRule},
+    import_rule::{ImportLayer, ImportRule},
+};
+use style_traits::ToCss;
+
+fn read_property_rule<'s, R>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    read: impl FnOnce(&PropertyRule) -> R,
+) -> Option<R> {
+    with_css_rule_native_binding(scope, object, |binding| binding.property_rule().map(read))?
+}
+
+fn sync_font_feature_values_maps<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    features: &FontFeatureValuesRule,
+) {
+    for (slot, entries) in [
+        (
+            CSS_FONT_FEATURE_VALUES_RULE_ANNOTATION_SLOT,
+            &features.annotation,
+        ),
+        (
+            CSS_FONT_FEATURE_VALUES_RULE_ORNAMENTS_SLOT,
+            &features.ornaments,
+        ),
+        (
+            CSS_FONT_FEATURE_VALUES_RULE_STYLISTIC_SLOT,
+            &features.stylistic,
+        ),
+        (CSS_FONT_FEATURE_VALUES_RULE_SWASH_SLOT, &features.swash),
+    ] {
+        sync_font_feature_values_map_slot(scope, rule, slot, entries, |value| [value.0]);
+    }
+    sync_font_feature_values_map_slot(
+        scope,
+        rule,
+        CSS_FONT_FEATURE_VALUES_RULE_STYLESET_SLOT,
+        &features.styleset,
+        |value| &value.0,
+    );
+    sync_font_feature_values_map_slot(
+        scope,
+        rule,
+        CSS_FONT_FEATURE_VALUES_RULE_CHARACTER_VARIANT_SLOT,
+        &features.character_variant,
+        |value| std::iter::once(value.0).chain(value.1).collect::<Vec<_>>(),
+    );
+}
+
+pub(crate) fn sync_css_font_feature_values_rule_slots_from_current_rule<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) {
+    // Release the wrapper registry borrow before allocating any JS objects.
+    if let Some(features) = with_css_rule_native_binding(scope, rule, |binding| {
+        binding.font_feature_values_rule().cloned()
+    })
+    .flatten()
+    {
+        sync_font_feature_values_maps(scope, rule, &features);
+    }
+}
+
+pub(crate) fn css_style_rule_selector_namespace_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> CssomSelectorNamespaceContext {
+    get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+        .map(|sheet| css_style_sheet_selector_namespace_context(scope, sheet))
+        .unwrap_or_default()
+}
+
+pub(crate) fn build_css_font_feature_values_rule_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    features: &FontFeatureValuesRule,
+    parent_style_sheet: Option<v8::Local<'s, v8::Object>>,
+    parent_rule: Option<v8::Local<'s, v8::Object>>,
+) -> v8::Local<'s, v8::Object> {
+    let object = CssFontFeatureValuesRuleDeclaration {
+        parent_rule,
+        parent_style_sheet,
+    }
+    .bind(scope)
+    .expect("CSSFontFeatureValuesRule declaration should bind");
+    sync_font_feature_values_maps(scope, object, features);
+    object
+}
+
+fn read_import_rule<'s, R>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    read: impl FnOnce(&ImportRule) -> R,
+) -> Option<R> {
+    with_css_rule_native_binding(scope, object, |binding| binding.with_import(read))?
+}
+
+fn sync_font_feature_values_map_slot<'s, 'a, T, V: AsRef<[u32]>>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+    entries: &'a [FFVDeclaration<T>],
+    values: impl Fn(&'a T) -> V,
+) {
+    let existing = get_private_object(scope, object, slot)
+        .and_then(|map| Some((map, css_font_feature_values_map_backing(scope, map)?)));
+    let (map, backing) = if let Some((map, backing)) = existing {
+        backing.clear();
+        (map, backing)
+    } else {
+        let backing = v8::Map::new(scope);
+        let Some(map) = new_css_font_feature_values_map(scope, backing) else {
+            return;
+        };
+        set_private_value(scope, object, slot, map.into());
+        (map, backing)
+    };
+    set_font_feature_values_map_metadata(scope, map, object, slot);
+    for entry in entries {
+        let Some(key) = v8_string(scope, &entry.name) else {
+            continue;
+        };
+        let value = font_feature_values_u32_array(scope, values(&entry.value).as_ref());
+        let _ = backing.set(scope, key.into(), value.into());
+    }
+}
+
+pub(crate) fn set_font_feature_values_map_metadata<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    map: v8::Local<'s, v8::Object>,
+    rule: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+) {
+    set_private_value(
+        scope,
+        map,
+        CSS_FONT_FEATURE_VALUES_MAP_OWNER_RULE_SLOT,
+        rule.into(),
+    );
+    set_private_string(scope, map, CSS_FONT_FEATURE_VALUES_MAP_GROUP_SLOT, slot);
+}
+
+pub(crate) fn font_feature_values_u32_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    values: &[u32],
+) -> v8::Local<'s, v8::Array> {
+    serialize_v8_array(scope, values).unwrap_or_else(|| v8::Array::new(scope, 0))
+}
+
+pub(crate) fn normalized_font_feature_values_map_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Array>> {
+    if let Ok(array) = v8::Local::<v8::Array>::try_from(value) {
+        let mut normalized = Vec::with_capacity(array.length() as usize);
+        for index in 0..array.length() {
+            let value = array.get_index(scope, index)?.uint32_value(scope)?;
+            normalized.push(value);
+        }
+        return serialize_v8_array(scope, normalized.as_slice());
+    }
+    let value = value.uint32_value(scope)?;
+    serialize_v8_array(scope, [value])
+}
+
+pub(crate) fn font_feature_values_map_values<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    values: v8::Local<'s, v8::Array>,
+) -> Option<Vec<u32>> {
+    let mut normalized = Vec::with_capacity(values.length() as usize);
+    for index in 0..values.length() {
+        normalized.push(values.get_index(scope, index)?.uint32_value(scope)?);
+    }
+    Some(normalized)
+}
+
+pub(crate) fn font_feature_values_map_group(
+    slot: &str,
+) -> Option<crate::live_stylesheet::FontFeatureValuesMapGroup> {
+    use crate::live_stylesheet::FontFeatureValuesMapGroup;
+
+    match slot {
+        CSS_FONT_FEATURE_VALUES_RULE_ANNOTATION_SLOT => Some(FontFeatureValuesMapGroup::Annotation),
+        CSS_FONT_FEATURE_VALUES_RULE_ORNAMENTS_SLOT => Some(FontFeatureValuesMapGroup::Ornaments),
+        CSS_FONT_FEATURE_VALUES_RULE_STYLISTIC_SLOT => Some(FontFeatureValuesMapGroup::Stylistic),
+        CSS_FONT_FEATURE_VALUES_RULE_STYLESET_SLOT => Some(FontFeatureValuesMapGroup::Styleset),
+        CSS_FONT_FEATURE_VALUES_RULE_CHARACTER_VARIANT_SLOT => {
+            Some(FontFeatureValuesMapGroup::CharacterVariant)
+        }
+        CSS_FONT_FEATURE_VALUES_RULE_SWASH_SLOT => Some(FontFeatureValuesMapGroup::Swash),
+        _ => None,
+    }
+}
+
+pub(crate) fn css_font_feature_values_rule_font_family_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let font_family = with_css_rule_native_binding(scope, instance.target(), |binding| {
+        Some(
+            binding
+                .font_feature_values_rule()?
+                .family_names
+                .to_css_string(),
+        )
+    })
+    .flatten()
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &font_family));
+}
+
+pub(crate) fn css_font_feature_values_rule_font_family_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(font_family) = cssom_dom_string_property_value(
+        scope,
+        args.get(0),
+        "CSSFontFeatureValuesRule",
+        "fontFamily",
+    ) else {
+        return;
+    };
+    let native_families = normalize_cssom_font_feature_values_families(&font_family);
+    if apply_css_font_feature_values_rule_font_family_mutation(
+        scope,
+        instance.target(),
+        native_families,
+    ) {
+        rv.set_undefined();
+        return;
+    }
+    sync_css_font_feature_values_rule_slots_from_current_rule(scope, instance.target());
+    rv.set_undefined();
+}
+
+pub(crate) fn css_font_feature_values_rule_annotation_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    css_font_feature_values_rule_map_getter(
+        scope,
+        instance.target(),
+        rv,
+        CSS_FONT_FEATURE_VALUES_RULE_ANNOTATION_SLOT,
+    );
+}
+
+pub(crate) fn css_font_feature_values_rule_ornaments_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    css_font_feature_values_rule_map_getter(
+        scope,
+        instance.target(),
+        rv,
+        CSS_FONT_FEATURE_VALUES_RULE_ORNAMENTS_SLOT,
+    );
+}
+
+pub(crate) fn css_font_feature_values_rule_stylistic_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    css_font_feature_values_rule_map_getter(
+        scope,
+        instance.target(),
+        rv,
+        CSS_FONT_FEATURE_VALUES_RULE_STYLISTIC_SLOT,
+    );
+}
+
+pub(crate) fn css_font_feature_values_rule_styleset_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    css_font_feature_values_rule_map_getter(
+        scope,
+        instance.target(),
+        rv,
+        CSS_FONT_FEATURE_VALUES_RULE_STYLESET_SLOT,
+    );
+}
+
+pub(crate) fn css_font_feature_values_rule_character_variant_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    css_font_feature_values_rule_map_getter(
+        scope,
+        instance.target(),
+        rv,
+        CSS_FONT_FEATURE_VALUES_RULE_CHARACTER_VARIANT_SLOT,
+    );
+}
+
+pub(crate) fn css_font_feature_values_rule_swash_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    css_font_feature_values_rule_map_getter(
+        scope,
+        instance.target(),
+        rv,
+        CSS_FONT_FEATURE_VALUES_RULE_SWASH_SLOT,
+    );
+}
+
+pub(crate) fn css_font_feature_values_rule_map_getter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+    slot: &'static str,
+) {
+    if let Some(map) = get_private_value(scope, rule, slot) {
+        rv.set(map);
+        return;
+    }
+    sync_css_font_feature_values_rule_slots_from_current_rule(scope, rule);
+    if let Some(map) = get_private_value(scope, rule, slot) {
+        rv.set(map);
+        return;
+    }
+    let Some(map) = new_css_font_feature_values_map(scope, v8::Map::new(scope)) else {
+        rv.set_undefined();
+        return;
+    };
+    set_font_feature_values_map_metadata(scope, map, rule, slot);
+    set_private_value(scope, rule, slot, map.into());
+    rv.set(map.into());
+}
+
+pub(crate) fn css_property_rule_name_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let name = read_property_rule(scope, instance.target(), |rule| {
+        format!("--{}", rule.name.0)
+    })
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &name));
+}
+
+pub(crate) fn css_property_rule_syntax_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let syntax = read_property_rule(scope, instance.target(), |rule| {
+        let syntax = rule.descriptors.syntax.as_ref()?;
+        Some(
+            syntax
+                .specified_string()
+                .map(str::to_owned)
+                .unwrap_or_else(|| syntax.to_css_string()),
+        )
+    })
+    .flatten()
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &syntax));
+}
+
+pub(crate) fn css_property_rule_inherits_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let inherits = read_property_rule(scope, instance.target(), |rule| rule.descriptors.inherits())
+        .unwrap_or_default();
+    rv.set_bool(inherits);
+}
+
+pub(crate) fn css_property_rule_initial_value_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let initial = read_property_rule(scope, instance.target(), |rule| {
+        rule.descriptors
+            .initial_value
+            .as_ref()
+            .map(|value| value.css_text().trim().to_owned())
+    })
+    .flatten();
+    if let Some(initial) = initial {
+        rv.set(v8_dynamic_string_value(scope, &initial));
+    } else {
+        rv.set(v8::null(scope).into());
+    }
+}
+
+pub(crate) fn css_font_feature_values_map_set_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "set")
+    else {
+        return;
+    };
+    let Some((name, key)) = css_font_feature_values_map_key(scope, &args, "set") else {
+        return;
+    };
+    let Some(value) = normalized_font_feature_values_map_value(scope, args.get(1)) else {
+        return;
+    };
+    let values = font_feature_values_map_values(scope, value);
+    if backing.set(scope, key.into(), value.into()).is_none() {
+        return;
+    }
+    let Some(values) = values else {
+        rv.set_undefined();
+        return;
+    };
+    let Some((rule, slot, group)) = css_font_feature_values_map_owner(scope, args.this()) else {
+        rv.set_undefined();
+        return;
+    };
+    if !font_feature_values_map_values_are_supported(&slot, &values) {
+        rv.set_undefined();
+        return;
+    }
+    if apply_css_font_feature_values_rule_map_entry_mutation(scope, rule, group, &name, &values) {
+        rv.set_undefined();
+        return;
+    }
+    sync_css_font_feature_values_rule_slots_from_current_rule(scope, rule);
+    rv.set_undefined();
+}
+
+fn css_font_feature_values_map_owner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    map: v8::Local<'s, v8::Object>,
+) -> Option<(
+    v8::Local<'s, v8::Object>,
+    String,
+    crate::live_stylesheet::FontFeatureValuesMapGroup,
+)> {
+    let rule = get_private_value(scope, map, CSS_FONT_FEATURE_VALUES_MAP_OWNER_RULE_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())?;
+    let slot = private_string(scope, map, CSS_FONT_FEATURE_VALUES_MAP_GROUP_SLOT);
+    let group = font_feature_values_map_group(&slot)?;
+    Some((rule, slot, group))
+}
+
+fn require_css_font_feature_values_map_backing<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: v8::Local<'s, v8::Object>,
+    member: &str,
+) -> Option<v8::Local<'s, v8::Map>> {
+    css_font_feature_values_map_backing(scope, receiver).or_else(|| {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute '{member}' on 'CSSFontFeatureValuesMap': Illegal invocation."
+            ),
+        );
+        None
+    })
+}
+
+fn css_font_feature_values_map_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    member: &'static str,
+) -> Option<(String, v8::Local<'s, v8::String>)> {
+    let name =
+        cssom_dom_string_property_value(scope, args.get(0), "CSSFontFeatureValuesMap", member)?;
+    let key = v8_string(scope, &name)?;
+    Some((name, key))
+}
+
+pub(crate) fn css_font_feature_values_map_size_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "get size")
+    else {
+        return;
+    };
+    rv.set_uint32(backing.size().min(u32::MAX as usize) as u32);
+}
+
+pub(crate) fn css_font_feature_values_map_get_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "get")
+    else {
+        return;
+    };
+    let Some((_, key)) = css_font_feature_values_map_key(scope, &args, "get") else {
+        return;
+    };
+    rv.set(
+        backing
+            .get(scope, key.into())
+            .unwrap_or_else(|| v8::undefined(scope).into()),
+    );
+}
+
+pub(crate) fn css_font_feature_values_map_has_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "has")
+    else {
+        return;
+    };
+    let Some((_, key)) = css_font_feature_values_map_key(scope, &args, "has") else {
+        return;
+    };
+    rv.set_bool(backing.has(scope, key.into()).unwrap_or(false));
+}
+
+pub(crate) fn css_font_feature_values_map_delete_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "delete")
+    else {
+        return;
+    };
+    let Some((name, key)) = css_font_feature_values_map_key(scope, &args, "delete") else {
+        return;
+    };
+    let deleted = backing.delete(scope, key.into()).unwrap_or(false);
+    if !deleted {
+        rv.set_bool(false);
+        return;
+    }
+    let Some((rule, _, group)) = css_font_feature_values_map_owner(scope, args.this()) else {
+        rv.set_bool(true);
+        return;
+    };
+    if apply_live_stylesheet_font_feature_values_rule_map_entry_delete(scope, rule, group, &name) {
+        rv.set_bool(true);
+        return;
+    }
+    sync_css_font_feature_values_rule_slots_from_current_rule(scope, rule);
+    rv.set_bool(false);
+}
+
+pub(crate) fn css_font_feature_values_map_clear_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "clear")
+    else {
+        return;
+    };
+    backing.clear();
+    let Some((rule, _, group)) = css_font_feature_values_map_owner(scope, args.this()) else {
+        rv.set_undefined();
+        return;
+    };
+    if apply_css_font_feature_values_rule_map_clear(scope, rule, group) {
+        rv.set_undefined();
+        return;
+    }
+    sync_css_font_feature_values_rule_slots_from_current_rule(scope, rule);
+    rv.set_undefined();
+}
+
+pub(crate) fn css_font_feature_values_map_entries_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    set_css_font_feature_values_map_iterator(
+        scope,
+        args.this(),
+        "entries",
+        MaplikeWebIdlIteratorMethod::Entries,
+        &mut rv,
+    );
+}
+
+pub(crate) fn css_font_feature_values_map_keys_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    set_css_font_feature_values_map_iterator(
+        scope,
+        args.this(),
+        "keys",
+        MaplikeWebIdlIteratorMethod::Keys,
+        &mut rv,
+    );
+}
+
+pub(crate) fn css_font_feature_values_map_values_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    set_css_font_feature_values_map_iterator(
+        scope,
+        args.this(),
+        "values",
+        MaplikeWebIdlIteratorMethod::Values,
+        &mut rv,
+    );
+}
+
+fn set_css_font_feature_values_map_iterator<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: v8::Local<'s, v8::Object>,
+    member: &'static str,
+    method: MaplikeWebIdlIteratorMethod,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, receiver, member) else {
+        return;
+    };
+    if let Some(iterator) = new_maplike_webidl_iterator(scope, backing, method) {
+        rv.set(iterator.into());
+    } else {
+        rv.set_undefined();
+    }
+}
+
+pub(crate) fn css_font_feature_values_map_for_each_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(backing) = require_css_font_feature_values_map_backing(scope, args.this(), "forEach")
+    else {
+        return;
+    };
+    if let Some(result) = call_maplike_webidl_for_each(
+        scope,
+        backing,
+        args.this(),
+        args.get(0),
+        args.get(1),
+        "CSSFontFeatureValuesMap forEach",
+    ) {
+        rv.set(result);
+    }
+}
+
+pub(crate) fn find_css_keyframe_rule_index<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parent_rule: v8::Local<'s, v8::Object>,
+    key: &str,
+) -> Option<u32> {
+    let index = with_css_rule_native_binding(scope, parent_rule, |binding| {
+        binding.find_keyframe_rule_index(key)
+    })??;
+    u32::try_from(index).ok()
+}
+
+pub(crate) fn css_import_rule_href_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let href = read_import_rule(scope, instance.target(), |rule| {
+        rule.url.as_specified_str().to_owned()
+    })
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &href));
+}
+
+pub(crate) fn css_import_rule_media_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    if let Some(list) = get_private_value(scope, instance.target(), CSS_IMPORT_RULE_MEDIA_LIST_SLOT)
+    {
+        rv.set(list);
+        return;
+    }
+    let list = build_media_list_object(scope, instance.target());
+    set_private_value(
+        scope,
+        instance.target(),
+        CSS_IMPORT_RULE_MEDIA_LIST_SLOT,
+        list.into(),
+    );
+    rv.set(list.into());
+}
+
+pub(crate) fn css_import_rule_media_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    super::media_list::forward_media_text(scope, &args);
+}
+
+pub(crate) fn css_import_rule_layer_name_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(layer_name) = read_import_rule(scope, instance.target(), |rule| match &rule.layer {
+        ImportLayer::None => None,
+        ImportLayer::Anonymous => Some(String::new()),
+        ImportLayer::Named(name) => Some(name.to_css_string()),
+    })
+    .flatten() else {
+        rv.set(v8::null(scope).into());
+        return;
+    };
+    rv.set(v8_dynamic_string_value(scope, &layer_name));
+}
+
+pub(crate) fn css_import_rule_supports_text_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let supports_text = read_import_rule(scope, instance.target(), |rule| {
+        rule.supports
+            .as_ref()
+            .map(|supports| supports.condition.to_css_string())
+    })
+    .flatten()
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &supports_text));
+}
+
+pub(crate) fn css_font_face_rule_style_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let style = css_font_face_rule_style_object(scope, instance.target());
+    rv.set(style.into());
+}
+
+pub(crate) fn css_font_face_rule_style_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    forward_rule_style(scope, &args);
+}
+
+pub(crate) fn css_page_rule_style_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let style = css_page_rule_style_object(scope, instance.target());
+    rv.set(style.into());
+}
+
+pub(crate) fn css_page_rule_style_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    forward_rule_style(scope, &args);
+}
+
+pub(crate) fn css_margin_rule_style_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let style = css_margin_rule_style_object(scope, instance.target());
+    rv.set(style.into());
+}
+
+pub(crate) fn css_margin_rule_style_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    forward_rule_style(scope, &args);
+}
+
+pub(crate) fn css_font_face_rule_style_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    if let Some(style) = get_private_object(scope, rule, CSS_AT_RULE_STYLE_OBJECT_SLOT) {
+        return style;
+    }
+    let context = rule
+        .get_creation_context(scope)
+        .expect("CSSFontFaceRule has a creation context");
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let style = build_lightweight_css_font_face_descriptors(scope);
+    crate::detached_css_style::bind_style_declaration_to_rule(scope, style, rule);
+    set_private_value(scope, rule, CSS_AT_RULE_STYLE_OBJECT_SLOT, style.into());
+    style
+}
+
+pub(crate) fn css_page_rule_style_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    if let Some(style) = get_private_object(scope, rule, CSS_AT_RULE_STYLE_OBJECT_SLOT) {
+        return style;
+    }
+    let context = rule
+        .get_creation_context(scope)
+        .expect("CSSPageRule has a creation context");
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let style = build_lightweight_css_page_descriptors(scope);
+    crate::detached_css_style::bind_style_declaration_to_rule(scope, style, rule);
+    set_private_value(scope, rule, CSS_AT_RULE_STYLE_OBJECT_SLOT, style.into());
+    style
+}
+
+pub(crate) fn css_margin_rule_name_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let name =
+        with_css_rule_native_binding(scope, instance.target(), |binding| binding.margin_name())
+            .flatten()
+            .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &name));
+}
+
+pub(crate) fn css_margin_rule_style_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    if let Some(style) = get_private_object(scope, rule, CSS_MARGIN_RULE_STYLE_OBJECT_SLOT) {
+        return style;
+    }
+    let context = rule
+        .get_creation_context(scope)
+        .expect("CSSMarginRule has a creation context");
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let style = build_lightweight_css_rule_style_declaration(scope);
+    crate::detached_css_style::bind_style_declaration_to_rule(scope, style, rule);
+    set_private_value(scope, rule, CSS_MARGIN_RULE_STYLE_OBJECT_SLOT, style.into());
+    style
+}
+
+pub(crate) fn css_keyframe_rule_key_text_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let this = css_rule_receiver(scope, &args);
+    let key_text = css_rule_native_keyframe_selector_text(scope, this).unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &key_text));
+}
+
+pub(crate) fn css_keyframe_rule_key_text_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(key_text) =
+        cssom_dom_string_property_value(scope, args.get(0), "CSSKeyframeRule", "keyText")
+    else {
+        return;
+    };
+    let Ok(selectors) = crate::live_stylesheet::parse_keyframe_selectors(&key_text) else {
+        throw_dom_exception_value(scope, "Invalid keyframe selector.", "SyntaxError");
+        return;
+    };
+    let this = css_rule_receiver(scope, &args);
+    apply_css_keyframe_rule_selector_mutation(scope, this, selectors);
+    rv.set_undefined();
+}
+
+pub(crate) fn css_keyframe_rule_style_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let this = css_rule_receiver(scope, &args);
+    let style = css_keyframe_rule_style_object(scope, this);
+    rv.set(style.into());
+}
+
+pub(crate) fn css_keyframe_rule_style_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    forward_rule_style(scope, &args);
+}
+
+pub(crate) fn css_keyframe_rule_style_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    if let Some(style) = get_private_object(scope, rule, CSS_KEYFRAME_RULE_STYLE_OBJECT_SLOT) {
+        return style;
+    }
+    let creation_context = rule
+        .get_creation_context(scope)
+        .expect("CSSKeyframeRule has a creation context");
+    if creation_context == scope.get_current_context() {
+        return css_keyframe_rule_style_object_in_current_context(scope, rule);
+    }
+    let style = {
+        let target_scope = &mut v8::ContextScope::new(scope, creation_context);
+        let style = css_keyframe_rule_style_object_in_current_context(target_scope, rule);
+        v8::Global::new(target_scope, style)
+    };
+    v8::Local::new(scope, &style)
+}
+
+fn css_keyframe_rule_style_object_in_current_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    let style = build_lightweight_css_keyframe_style_declaration(scope);
+    crate::detached_css_style::bind_style_declaration_to_rule(scope, style, rule);
+    set_private_value(
+        scope,
+        rule,
+        CSS_KEYFRAME_RULE_STYLE_OBJECT_SLOT,
+        style.into(),
+    );
+    style
+}
+
+pub(crate) fn css_namespace_rule_namespace_uri_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let namespace_uri = with_css_rule_native_binding(scope, instance.target(), |binding| {
+        Some(binding.namespace_rule()?.url.to_string())
+    })
+    .flatten()
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &namespace_uri));
+}
+
+pub(crate) fn css_namespace_rule_prefix_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let prefix = with_css_rule_native_binding(scope, instance.target(), |binding| {
+        Some(binding.namespace_rule()?.prefix.as_ref()?.0.to_string())
+    })
+    .flatten()
+    .unwrap_or_default();
+    rv.set(v8_dynamic_string_value(scope, &prefix));
+}
+
+pub(crate) fn css_style_rule_style_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let style = css_style_rule_style_object(scope, instance.target());
+    rv.set(style.into());
+}
+
+pub(crate) fn css_style_rule_style_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    forward_rule_style(scope, &args);
+}
+
+pub(crate) fn css_style_rule_style_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    if let Some(style) = get_private_object(scope, rule, CSS_STYLE_RULE_STYLE_OBJECT_SLOT) {
+        return style;
+    }
+    let context = rule
+        .get_creation_context(scope)
+        .expect("CSSStyleRule has a creation context");
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let style = build_lightweight_css_rule_style_declaration(scope);
+    crate::detached_css_style::bind_style_declaration_to_rule(scope, style, rule);
+    set_private_value(scope, rule, CSS_STYLE_RULE_STYLE_OBJECT_SLOT, style.into());
+    style
+}
+
+pub(crate) fn css_style_rule_css_rules_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    rv.set(css_grouping_rule_rules_array(scope, instance.target()).into());
+}
+
+pub(crate) fn css_nested_declarations_style_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    instance: moli_webapi_declare::WebApiInstance<'s>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    rv.set(css_nested_declarations_style_object(scope, instance.target()).into());
+}
+
+pub(crate) fn css_nested_declarations_style_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _instance: moli_webapi_declare::WebApiInstance<'s>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    forward_rule_style(scope, &args);
+}
+
+pub(crate) fn css_nested_declarations_style_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    if let Some(style) = get_private_object(scope, rule, CSS_NESTED_DECLARATIONS_STYLE_OBJECT_SLOT)
+    {
+        return style;
+    }
+    let context = rule
+        .get_creation_context(scope)
+        .expect("CSSNestedDeclarations has a creation context");
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let style = build_lightweight_css_rule_style_declaration(scope);
+    crate::detached_css_style::bind_style_declaration_to_rule(scope, style, rule);
+    set_private_value(
+        scope,
+        rule,
+        CSS_NESTED_DECLARATIONS_STYLE_OBJECT_SLOT,
+        style.into(),
+    );
+    style
+}

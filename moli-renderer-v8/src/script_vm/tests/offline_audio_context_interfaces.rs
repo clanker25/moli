@@ -1,0 +1,205 @@
+use super::*;
+
+#[test]
+fn bounded_offline_audio_constructors_convert_overloads_and_render_size_in_each_realm() {
+    let mut vm = new_storage_page_task_executor_test_vm("https://offline-constructor.test/");
+    vm.eval("document.body.innerHTML = '<iframe id=child></iframe>'")
+        .unwrap();
+    vm.eval(&format!(
+        "({}).then(value => globalThis.__offlineConstructorDone = value, error => globalThis.__offlineConstructorDone = String(error));",
+        include_str!("offline_audio_context_interfaces.js")
+    ))
+    .unwrap();
+    assert_eq!(
+        vm.eval_after_selected_page_tasks("JSON.stringify(__nodeReplacementResults.failures)")
+            .unwrap(),
+        "[]"
+    );
+    assert_eq!(vm.eval("__offlineConstructorDone").unwrap(), "true");
+}
+
+#[test]
+fn retired_child_document_closes_its_offline_audio_contexts() {
+    let mut vm = new_storage_page_task_executor_test_vm("https://offline-audio-retirement.test/");
+    vm.eval(
+        r#"
+globalThis.offlineRetirementResult = 'pending';
+(async () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow;
+    const idle = new child.OfflineAudioContext(1, 128, 48000);
+    const rendering = new child.OfflineAudioContext(1, 128, 48000);
+    const parent = new OfflineAudioContext(1, 128, 48000);
+    let completionEvents = 0;
+    rendering.oncomplete = () => { ++completionEvents; };
+    const pending = rendering.startRendering();
+    frame.remove();
+    let errorName = null;
+    try { await idle.startRendering(); } catch (error) { errorName = error.name; }
+    await pending;
+    const parentWasSuspended = parent.state === 'suspended';
+    const buffer = await parent.startRendering();
+    return JSON.stringify([idle.state, rendering.state, errorName, completionEvents, parentWasSuspended, buffer.length]);
+})().then(value => { globalThis.offlineRetirementResult = value; }, error => {
+    globalThis.offlineRetirementResult = String(error);
+});
+"#,
+    )
+    .expect("offline context retirement should evaluate");
+    assert_eq!(
+        vm.eval_after_selected_page_tasks("offlineRetirementResult")
+            .unwrap(),
+        r#"["closed","closed","InvalidStateError",0,true,128]"#,
+    );
+}
+
+#[test]
+fn registered_offline_rendering_uses_the_original_graph_and_clock() {
+    let mut vm = new_storage_html_test_vm("https://bindings.test/");
+    vm.eval(
+        r###"
+        globalThis.audio = new OfflineAudioContext(1, 270, 8192);
+        const source = audio.createBufferSource();
+        const data = audio.createBuffer(1, 270, 8192);
+        data.getChannelData(0).fill(0.25);
+        source.buffer = data;
+        source.connect(audio.destination);
+        source.start();
+        void (globalThis.view = new Proxy(audio, {}));
+    "###,
+    )
+    .unwrap();
+    register_test_web_api_proxies(&mut vm, &["view"]);
+    let result = vm
+        .eval(
+            r###"(() => {
+        if (view.length !== 270) return 'length';
+        globalThis.done = 'pending';
+        view.startRendering().then(buffer => {
+            done = [buffer.length, buffer.sampleRate, buffer.getChannelData(0)[269],
+                audio.currentTime === 384 / 8192, audio.state].join(':');
+        }, error => { done = String(error); });
+        return 'ok';
+    })()"###,
+        )
+        .unwrap();
+    assert_eq!(result, "ok");
+    assert_eq!(vm.eval("done").unwrap(), "270:8192:0.25:true:closed");
+}
+
+#[test]
+fn base_audio_context_getters_report_the_whole_last_render_quantum() {
+    let mut vm = new_storage_test_vm("https://audio-context-clock.test/");
+    vm.exec(
+        r#"
+        globalThis.renderResult = 'pending';
+        (async () => {
+            const proto = BaseAudioContext.prototype;
+            const time = Object.getOwnPropertyDescriptor(proto, 'currentTime');
+            const state = Object.getOwnPropertyDescriptor(proto, 'state');
+            if (!time || !state || time.set || state.set) return 'prototype';
+            const ctx = new OfflineAudioContext(1, 270, 8192);
+            if (state.get.call(ctx) !== 'suspended' || time.get.call(ctx) !== 0) return 'initial';
+            if (Object.hasOwn(ctx, 'currentTime') || Object.hasOwn(ctx, 'state')) return 'own';
+            for (const getter of [time.get, state.get]) {
+                try {
+                    getter.call({});
+                    return 'receiver';
+                } catch (error) {
+                    if (!(error instanceof TypeError)) return 'error';
+                }
+            }
+            const buffer = await ctx.startRendering();
+            if (buffer.length !== 270 || ctx.currentTime !== 384 / 8192 || ctx.state !== 'closed')
+                return 'final quantum';
+            const real = new AudioContext();
+            await real.close();
+            if (state.get.call(real) !== 'closed' || typeof time.get.call(real) !== 'number')
+                return 'realtime close';
+            return 'ok';
+        })().then(value => renderResult = value, error => renderResult = String(error));
+        "#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("renderResult").unwrap(), "ok");
+}
+
+#[test]
+fn registered_audio_contexts_keep_their_rates_destinations_and_quantum() {
+    let mut vm = new_storage_html_test_vm("https://bindings.test/");
+    vm.eval(
+        r###"
+        globalThis.a = new OfflineAudioContext(1, 256, 8192);
+        globalThis.b = new OfflineAudioContext(2, 128, 48000);
+        globalThis.audioView = new Proxy(a, {});
+        void (globalThis.stereoView = new Proxy(b, {}));
+    "###,
+    )
+    .unwrap();
+    register_test_web_api_proxies(&mut vm, &["audioView", "stereoView"]);
+    let result = vm.eval(r###"(() => {
+        if (audioView.sampleRate !== 8192 || stereoView.sampleRate !== 48000) return 'rates';
+        if (audioView.destination !== a.destination && stereoView.destination !== b.destination) return 'destination';
+        if (audioView.destination.context !== a || stereoView.destination.context !== b) return 'context';
+        if (audioView.renderQuantumSize !== 128 || audioView.renderQuantumSize !== a.renderQuantumSize) return 'quantum';
+        return 'ok';
+    })()"###).unwrap();
+    assert_eq!(result, "ok");
+}
+
+#[test]
+fn audio_context_metadata_is_readonly_and_shared_on_the_owner_prototype() {
+    let mut vm = new_storage_test_vm("https://audio-context-readonly-metadata.test/");
+    let result = vm.eval(r##"
+        (() => {
+            const a = new OfflineAudioContext(1, 257, 8000);
+            const b = new OfflineAudioContext(2, 129, 48000);
+            for (const [owner, key, expected, other] of [
+                [BaseAudioContext, 'sampleRate', 8000, 48000],
+                [BaseAudioContext, 'destination', a.destination, b.destination],
+                [OfflineAudioContext, 'length', 257, 129],
+            ]) {
+                const d = Object.getOwnPropertyDescriptor(owner.prototype, key);
+                if (!d || !d.enumerable || !d.configurable || d.set || Object.hasOwn(a, key)) {
+                    return key + ' descriptor';
+                }
+                if (Reflect.set(a, key, null) && a[key] !== expected || d.get.call(b) !== other) {
+                    return key + ' value';
+                }
+                try { d.get.call({}); return key + ' receiver'; }
+                catch (e) { if (!(e instanceof TypeError)) return e.name; }
+            }
+            return a.destination !== b.destination && a.destination.context === a ? 'ok' : 'destination';
+        })()
+    "##).unwrap();
+    assert_eq!(result, "ok");
+}
+
+#[test]
+fn registered_audio_context_close_only_transitions_the_owner() {
+    let mut vm = new_storage_html_test_vm("https://bindings.test/");
+    vm.eval(
+        r###"
+        globalThis.audio = new AudioContext();
+        globalThis.other = new AudioContext();
+        void (globalThis.view = new Proxy(audio, {}));
+    "###,
+    )
+    .unwrap();
+    register_test_web_api_proxies(&mut vm, &["view"]);
+    let result = vm
+        .eval(
+            r###"(() => {
+        globalThis.result = 'pending';
+        view.close().then(() => {
+            result = [audio.state, view.state, other.state !== 'closed'].join(':');
+            other.close();
+        }, error => { result = error.name; });
+        return 'ok';
+    })()"###,
+        )
+        .unwrap();
+    assert_eq!(result, "ok");
+    assert_eq!(vm.eval("result").unwrap(), "closed:closed:true");
+}

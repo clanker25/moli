@@ -1,0 +1,691 @@
+use super::*;
+use crate::live_stylesheet::{NativeStylesheetRule, StylesheetRuleWrapperBinding, rule_operations};
+use style::{
+    parser::NestingContext,
+    stylesheets::{CssRule, CssRuleTypes},
+};
+
+pub(crate) fn apply_stylo_top_level_insert_rule_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sheet: v8::Local<'s, v8::Object>,
+    rules: v8::Local<'s, v8::Object>,
+    rule_text: &str,
+    index: u32,
+) -> Result<(), CssRuleInsertError> {
+    insert_css_style_sheet_live_rule(scope, sheet, rule_text, index as usize)?;
+    insert_css_rule_list_unmaterialized_rule(scope, rules, index);
+    sync_css_style_sheet_change(scope, sheet);
+    Ok(())
+}
+
+pub(crate) fn throw_insert_rule_error(scope: &mut v8::PinScope<'_, '_>, error: CssRuleInsertError) {
+    match error {
+        CssRuleInsertError::Syntax => {
+            webidl::throw_dom_exception(scope, "SyntaxError", "Invalid CSS rule.");
+        }
+        CssRuleInsertError::IndexSize => {
+            webidl::throw_index_size_error(scope);
+        }
+        CssRuleInsertError::HierarchyRequest => {
+            webidl::throw_dom_exception(
+                scope,
+                "HierarchyRequestError",
+                "CSS rule cannot be inserted at this position.",
+            );
+        }
+        CssRuleInsertError::InvalidState => {
+            webidl::throw_dom_exception(
+                scope,
+                "InvalidStateError",
+                "@namespace rules cannot be inserted while style rules remain.",
+            );
+        }
+    }
+}
+
+pub(crate) fn build_css_rule_object_from_native_binding<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    binding: &crate::live_stylesheet::StylesheetRuleWrapperBinding,
+    parent_style_sheet: Option<v8::Local<'s, v8::Object>>,
+    parent_rule: Option<v8::Local<'s, v8::Object>>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let rule_type = binding.rule_type();
+    let rule = match rule_type {
+        CssRuleType::Style => CssStyleRuleDeclaration {
+            parent_style_sheet,
+            parent_rule,
+        }
+        .bind(scope)
+        .ok()?,
+        CssRuleType::Keyframe => CssKeyframeRuleDeclaration {
+            parent_style_sheet,
+            parent_rule,
+        }
+        .bind(scope)
+        .ok()?,
+        CssRuleType::NestedDeclarations => CssNestedDeclarationsRuleDeclaration {
+            parent_style_sheet,
+            parent_rule: parent_rule?,
+        }
+        .bind(scope)
+        .ok()?,
+        CssRuleType::FontFeatureValues => build_css_font_feature_values_rule_object(
+            scope,
+            binding.font_feature_values_rule()?,
+            parent_style_sheet,
+            parent_rule,
+        ),
+        CssRuleType::Property => CssPropertyRuleDeclaration {
+            rule_type: CSS_RULE_UNKNOWN_RULE_TYPE,
+            parent_style_sheet,
+            parent_rule,
+        }
+        .bind(scope)
+        .ok()?,
+        CssRuleType::Margin => CssMarginRuleDeclaration {
+            parent_style_sheet,
+            parent_rule,
+        }
+        .bind(scope)
+        .ok()?,
+        rule_type => build_css_generic_at_rule_object_from_stylo_rule_type(
+            scope,
+            rule_type,
+            parent_style_sheet,
+            parent_rule,
+        ),
+    };
+    note_css_rule_wrapper_construction();
+    Some(rule)
+}
+
+pub(crate) fn apply_stylo_top_level_delete_rule_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sheet: v8::Local<'s, v8::Object>,
+    rules: v8::Local<'s, v8::Object>,
+    index: u32,
+) -> Result<(), CssRuleInsertError> {
+    delete_css_style_sheet_live_rule(scope, sheet, index as usize)?;
+    delete_css_rule_list_rule(scope, rules, index);
+    Ok(())
+}
+
+pub(crate) fn throw_delete_rule_error(scope: &mut v8::PinScope<'_, '_>, error: CssRuleInsertError) {
+    match error {
+        CssRuleInsertError::IndexSize => webidl::throw_index_size_error(scope),
+        CssRuleInsertError::InvalidState => {
+            webidl::throw_dom_exception(
+                scope,
+                "InvalidStateError",
+                "@namespace rules cannot be removed while style rules remain.",
+            );
+        }
+        CssRuleInsertError::HierarchyRequest => {
+            webidl::throw_dom_exception(
+                scope,
+                "HierarchyRequestError",
+                "CSS rule cannot be deleted from this stylesheet.",
+            );
+        }
+        CssRuleInsertError::Syntax => {
+            webidl::throw_dom_exception(scope, "SyntaxError", "Invalid CSS rule.");
+        }
+    }
+}
+
+pub(crate) fn apply_live_stylesheet_nested_rule_insert_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rules: v8::Local<'s, v8::Object>,
+    rule_text: &str,
+    index: u32,
+    parent_style_sheet: v8::Local<'s, v8::Object>,
+    parent_path: &[usize],
+    parse_relative_rule_type: Option<CssRuleType>,
+    containing_rule_types: CssRuleTypes,
+) -> Result<(), CssRuleInsertError> {
+    insert_css_style_sheet_live_nested_rule(
+        scope,
+        parent_style_sheet,
+        parent_path,
+        rule_text,
+        index as usize,
+        containing_rule_types.bits(),
+        parse_relative_rule_type,
+    )?;
+    insert_css_rule_list_unmaterialized_rule(scope, rules, index);
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    Ok(())
+}
+
+pub(crate) fn apply_live_stylesheet_nested_rule_delete_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rules: v8::Local<'s, v8::Object>,
+    index: u32,
+    parent_style_sheet: v8::Local<'s, v8::Object>,
+    parent_path: &[usize],
+) -> Result<(), CssRuleInsertError> {
+    delete_css_style_sheet_live_nested_rule(
+        scope,
+        parent_style_sheet,
+        parent_path,
+        index as usize,
+    )?;
+    delete_css_rule_list_rule(scope, rules, index);
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    Ok(())
+}
+
+pub(crate) fn apply_live_stylesheet_keyframe_rule_insert_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rules: v8::Local<'s, v8::Object>,
+    rule_text: &str,
+    index: u32,
+    parent_style_sheet: v8::Local<'s, v8::Object>,
+    parent_path: &[usize],
+) -> Result<(), CssRuleInsertError> {
+    insert_css_style_sheet_live_keyframe_rule(
+        scope,
+        parent_style_sheet,
+        parent_path,
+        rule_text,
+        index as usize,
+    )?;
+    insert_css_rule_list_unmaterialized_rule(scope, rules, index);
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    Ok(())
+}
+
+pub(crate) fn apply_live_stylesheet_keyframe_rule_delete_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rules: v8::Local<'s, v8::Object>,
+    index: u32,
+    parent_style_sheet: v8::Local<'s, v8::Object>,
+    parent_path: &[usize],
+) -> Result<(), CssRuleInsertError> {
+    delete_css_style_sheet_live_keyframe_rule(
+        scope,
+        parent_style_sheet,
+        parent_path,
+        index as usize,
+    )?;
+    delete_css_rule_list_rule(scope, rules, index);
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    Ok(())
+}
+
+pub(crate) fn css_style_rule_selector_text_from_live_stylesheet_rule<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+) -> Option<String> {
+    css_rule_native_style_selector_text(scope, object)
+}
+
+pub(crate) fn apply_css_keyframe_rule_selector_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    selectors: style::stylesheets::keyframes_rule::KeyframeSelectors,
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        return binding
+            .native_rule()
+            .replace_keyframe_selectors(binding.shared_lock(), selectors)
+            .is_ok();
+    }
+    let Some(parent_rule) = get_private_value(scope, rule, CSS_RULE_PARENT_RULE_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(parent_path) =
+        css_rule_path_in_parent_style_sheet(scope, parent_rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Some(rules) = get_private_value(scope, parent_rule, CSS_KEYFRAMES_RULE_RULES_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(index) = css_rule_list_rule_index(scope, rules, rule) else {
+        return false;
+    };
+    let Ok(()) = set_css_style_sheet_live_keyframe_rule_selector(
+        scope,
+        parent_style_sheet,
+        &parent_path,
+        index as usize,
+        selectors,
+    ) else {
+        return false;
+    };
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn apply_css_style_rule_selector_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    selector_text: &str,
+) -> bool {
+    let (containing_rule_types, parse_relative_rule_type) =
+        if let Some(parent_rule) = get_private_object(scope, rule, CSS_RULE_PARENT_RULE_SLOT) {
+            let Some(nesting) = rule_nesting_for_parent(scope, parent_rule) else {
+                return false;
+            };
+            nesting
+        } else {
+            (CssRuleTypes::default(), None)
+        };
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        let namespaces =
+            detached_rule_namespaces(&css_style_rule_selector_namespace_context(scope, rule));
+        let selectors =
+            binding.detached_parser_context(CssRuleType::Style, &namespaces, |context| {
+                context.nesting_context =
+                    NestingContext::new(containing_rule_types, parse_relative_rule_type);
+                rule_operations::parse_rule_selectors(context, selector_text)
+            });
+        return selectors
+            .and_then(|selectors| {
+                binding
+                    .native_rule()
+                    .replace_style_selectors(binding.shared_lock(), selectors)
+            })
+            .is_ok();
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(()) = set_css_style_sheet_live_style_rule_selector(
+        scope,
+        parent_style_sheet,
+        &rule_path,
+        selector_text,
+        containing_rule_types.bits(),
+        parse_relative_rule_type,
+    ) else {
+        return false;
+    };
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+fn reset_css_rule_children_after_replacement<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    rule_type: CssRuleType,
+) {
+    let Some(slot) = css_rule_nested_rules_slot_for_stylo_rule_type(rule_type) else {
+        return;
+    };
+    let Some(rules) = get_private_object(scope, rule, slot) else {
+        return;
+    };
+
+    for (_, child) in css_rule_list_materialized_entries(scope, rules) {
+        detach_css_rule_from_parent(scope, child);
+    }
+
+    reset_css_rule_list_materialized_items(scope, rules);
+    initialize_native_css_rule_child_list(scope, rule, rules);
+}
+
+pub(super) fn sync_native_css_rule_wrapper_after_replacement<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+) {
+    let Some(rule_type) = css_rule_native_rule_type(scope, rule) else {
+        return;
+    };
+    if rule_type == CssRuleType::FontFeatureValues {
+        sync_css_font_feature_values_rule_slots_from_current_rule(scope, rule);
+    }
+    reset_css_rule_children_after_replacement(scope, rule, rule_type);
+}
+
+pub(crate) fn apply_live_stylesheet_css_rule_replacement_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    rule_text: &str,
+) -> bool {
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    if rule_path.len() == 1 {
+        let index = rule_path[0];
+        let Ok(()) = replace_css_style_sheet_live_rule(scope, parent_style_sheet, rule_text, index)
+        else {
+            return false;
+        };
+        sync_native_css_rule_wrapper_after_replacement(scope, rule);
+        sync_css_style_sheet_change(scope, parent_style_sheet);
+        return true;
+    }
+
+    let Some(parent_rule) = get_private_value(scope, rule, CSS_RULE_PARENT_RULE_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some((containing_rule_types, parse_relative_rule_type)) =
+        rule_nesting_for_parent(scope, parent_rule)
+    else {
+        return false;
+    };
+    let parent_path = &rule_path[..rule_path.len() - 1];
+    let index = *rule_path.last().unwrap_or(&0);
+    let Ok(()) = replace_css_style_sheet_live_nested_rule(
+        scope,
+        parent_style_sheet,
+        parent_path,
+        rule_text,
+        index,
+        containing_rule_types.bits(),
+        parse_relative_rule_type,
+    ) else {
+        return false;
+    };
+    sync_native_css_rule_wrapper_after_replacement(scope, rule);
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn apply_live_stylesheet_keyframe_rule_replacement_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    rule_text: &str,
+) -> bool {
+    let Some(parent_rule) = get_private_value(scope, rule, CSS_RULE_PARENT_RULE_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(parent_path) =
+        css_rule_path_in_parent_style_sheet(scope, parent_rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Some(rules) = get_private_value(scope, parent_rule, CSS_KEYFRAMES_RULE_RULES_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(index) = css_rule_list_rule_index(scope, rules, rule) else {
+        return false;
+    };
+    let Ok(()) = replace_css_style_sheet_live_keyframe_rule(
+        scope,
+        parent_style_sheet,
+        &parent_path,
+        rule_text,
+        index as usize,
+    ) else {
+        return false;
+    };
+    sync_native_css_rule_wrapper_after_replacement(scope, rule);
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn apply_css_keyframes_rule_name_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        return binding
+            .native_rule()
+            .replace_keyframes_name(binding.shared_lock(), name)
+            .is_ok();
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(()) =
+        set_css_style_sheet_live_keyframes_rule_name(scope, parent_style_sheet, &rule_path, name)
+    else {
+        return false;
+    };
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn apply_css_page_rule_selector_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    selector_text: &str,
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        let selectors =
+            binding.detached_parser_context(CssRuleType::Page, &Default::default(), |context| {
+                moli_css_parse::parse_page_selectors_with_stylo_context(selector_text, context)
+            });
+        return selectors
+            .and_then(|selectors| {
+                binding
+                    .native_rule()
+                    .replace_page_selectors(binding.shared_lock(), selectors)
+            })
+            .is_ok();
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(()) = set_css_style_sheet_live_page_rule_selectors(
+        scope,
+        parent_style_sheet,
+        &rule_path,
+        selector_text,
+    ) else {
+        return false;
+    };
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn initialize_native_css_rule_child_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    rules: v8::Local<'s, v8::Object>,
+) {
+    let parent_style_sheet = get_private_object(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT);
+    bind_css_rule_list_to_parent(scope, rules, parent_style_sheet, Some(rule));
+}
+
+fn edit_isolated_font_feature_values<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    binding: StylesheetRuleWrapperBinding,
+    edit: impl FnOnce(&mut style::stylesheets::font_feature_values_rule::FontFeatureValuesRule) -> bool,
+) -> bool {
+    let NativeStylesheetRule::Css(CssRule::FontFeatureValues(current)) = binding.native_rule()
+    else {
+        return false;
+    };
+    let mut next = current.as_ref().clone();
+    if !edit(&mut next) {
+        return true;
+    }
+    let replacement =
+        NativeStylesheetRule::Css(CssRule::FontFeatureValues(style::servo_arc::Arc::new(next)));
+    replace_detached_native_rule(scope, rule, binding, replacement).is_ok()
+}
+
+pub(crate) fn apply_css_font_feature_values_rule_font_family_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    font_families: Vec<style::values::computed::font::FamilyName>,
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        return edit_isolated_font_feature_values(scope, rule, binding, |current| {
+            current.family_names = font_families;
+            true
+        });
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(()) = set_css_style_sheet_live_font_feature_values_rule_font_family(
+        scope,
+        parent_style_sheet,
+        &rule_path,
+        font_families,
+    ) else {
+        return false;
+    };
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn apply_css_font_feature_values_rule_map_entry_mutation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    group: crate::live_stylesheet::FontFeatureValuesMapGroup,
+    name: &str,
+    values: &[u32],
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        let Ok(edit) = rule_operations::FontFeatureValuesEntryEdit::parse(group, name, values)
+        else {
+            return false;
+        };
+        return edit_isolated_font_feature_values(scope, rule, binding, |current| {
+            edit.apply(current);
+            true
+        });
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(()) = set_css_style_sheet_live_font_feature_values_rule_map_entry(
+        scope,
+        parent_style_sheet,
+        &rule_path,
+        group,
+        name,
+        values,
+    ) else {
+        return false;
+    };
+    sync_css_style_sheet_change(scope, parent_style_sheet);
+    true
+}
+
+pub(crate) fn apply_live_stylesheet_font_feature_values_rule_map_entry_delete<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    group: crate::live_stylesheet::FontFeatureValuesMapGroup,
+    name: &str,
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        let name = style::Atom::from(name);
+        return edit_isolated_font_feature_values(scope, rule, binding, |current| {
+            group.delete_entry(current, &name)
+        });
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(changed) = delete_css_style_sheet_live_font_feature_values_rule_map_entry(
+        scope,
+        parent_style_sheet,
+        &rule_path,
+        group,
+        name,
+    ) else {
+        return false;
+    };
+    if changed {
+        sync_css_style_sheet_change(scope, parent_style_sheet);
+    }
+    true
+}
+
+pub(crate) fn apply_css_font_feature_values_rule_map_clear<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rule: v8::Local<'s, v8::Object>,
+    group: crate::live_stylesheet::FontFeatureValuesMapGroup,
+) -> bool {
+    if let Some(binding) = css_rule_isolated_binding(scope, rule) {
+        return edit_isolated_font_feature_values(scope, rule, binding, |current| {
+            if group.is_empty(current) {
+                return false;
+            }
+            group.clear_entries(current);
+            true
+        });
+    }
+    let Some(parent_style_sheet) = get_private_value(scope, rule, CSS_RULE_PARENT_STYLE_SHEET_SLOT)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(rule_path) = css_rule_path_in_parent_style_sheet(scope, rule, parent_style_sheet)
+    else {
+        return false;
+    };
+    let Ok(changed) = clear_css_style_sheet_live_font_feature_values_rule_map(
+        scope,
+        parent_style_sheet,
+        &rule_path,
+        group,
+    ) else {
+        return false;
+    };
+    if changed {
+        sync_css_style_sheet_change(scope, parent_style_sheet);
+    }
+    true
+}

@@ -1,0 +1,654 @@
+use v8::RegExpCreationFlags;
+
+use crate::custom_elements::is_form_associated_custom_element_handle;
+use crate::webidl;
+use moli_dom::forms::{
+    FormControlValidity, form_control_type_supports_intrinsic_validation, input_range_overflow,
+    input_range_underflow, input_step as form_input_step, input_step_base as form_input_step_base,
+    input_type_value_mismatch, normalize_custom_validation_message, number_aligns_to_step,
+    number_step_mismatch, parse_input_numeric_value as parse_input_numeric_value_for_type,
+    text_control_suffers_too_long as form_text_control_suffers_too_long,
+    text_control_suffers_too_short as form_text_control_suffers_too_short,
+};
+use moli_v8_util::NativeRegExp;
+use moli_webapi::validity_state::ValidityStateDeclaration;
+
+use super::super::{
+    element_internals_validation_message_for_target_handle,
+    element_internals_validity_for_target_handle, element_internals_will_validate_for_handle,
+};
+use super::*;
+
+#[derive(webidl::WebIdlArgs)]
+#[webidl(prefix = "HTMLFormControl.setCustomValidity")]
+struct SetCustomValidityArgs {
+    #[webidl(required)]
+    message: String,
+}
+
+type ControlValidity = FormControlValidity;
+
+pub(in crate::native_bridge) fn form_validate_for_submission(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    form_handle: DomHandle,
+) -> bool {
+    form_check_validity(scope, runtime_ptr, form_handle)
+}
+
+pub(in crate::native_bridge) fn form_check_validity_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, form_handle)) =
+        node_runtime_and_handle_from_args_or_detached(scope, &args)
+    else {
+        rv.set_bool(true);
+        return;
+    };
+    rv.set_bool(form_check_validity(scope, runtime_ptr, form_handle));
+}
+
+pub(in crate::native_bridge) fn form_report_validity_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, form_handle)) =
+        node_runtime_and_handle_from_args_or_detached(scope, &args)
+    else {
+        rv.set_bool(true);
+        return;
+    };
+    rv.set_bool(form_check_validity(scope, runtime_ptr, form_handle));
+}
+
+fn form_check_validity(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    form_handle: DomHandle,
+) -> bool {
+    let invalid_controls = {
+        let runtime = unsafe { &*runtime_ptr };
+        if runtime
+            .dom_host()
+            .node(form_handle)
+            .and_then(Node::as_element)
+            .is_none_or(|element| !element.is_html_form())
+        {
+            return true;
+        }
+        invalid_form_control_handles(scope, runtime_ptr, form_handle)
+    };
+
+    for handle in &invalid_controls {
+        dispatch_invalid_event(scope, runtime_ptr, *handle);
+    }
+    invalid_controls.is_empty()
+}
+
+fn invalid_form_control_handles(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    form_handle: DomHandle,
+) -> Vec<DomHandle> {
+    let controls = {
+        let runtime = unsafe { &*runtime_ptr };
+        form_control_elements(runtime, form_handle)
+    };
+    controls
+        .into_iter()
+        .filter(|handle| !control_satisfies_constraints(scope, runtime_ptr, *handle))
+        .collect()
+}
+
+pub(in crate::native_bridge) fn control_check_validity_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, handle)) = node_runtime_and_handle_from_args_or_detached(scope, &args)
+    else {
+        rv.set_bool(true);
+        return;
+    };
+    rv.set_bool(control_check_validity(scope, runtime_ptr, handle));
+}
+
+pub(in crate::native_bridge) fn control_report_validity_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, handle)) = node_runtime_and_handle_from_args_or_detached(scope, &args)
+    else {
+        rv.set_bool(true);
+        return;
+    };
+    rv.set_bool(control_check_validity(scope, runtime_ptr, handle));
+}
+
+fn control_check_validity(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    handle: DomHandle,
+) -> bool {
+    let is_valid = control_satisfies_constraints(scope, runtime_ptr, handle);
+    if !is_valid {
+        dispatch_invalid_event(scope, runtime_ptr, handle);
+    }
+    is_valid
+}
+
+pub(in crate::native_bridge) fn control_set_custom_validity_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(parsed) = webidl::parse_args::<SetCustomValidityArgs>(scope, &args) else {
+        rv.set_undefined();
+        return;
+    };
+    let Ok((runtime_ptr, handle)) = node_runtime_and_handle_from_args_or_detached(scope, &args)
+    else {
+        rv.set_undefined();
+        return;
+    };
+    let message = normalize_custom_validation_message(&parsed.message);
+    let runtime = unsafe { &mut *runtime_ptr };
+    let old_state = runtime.retained_current_element_state(handle);
+    let changed = runtime
+        .dom_host_mut()
+        .set_custom_validation_message(handle, &message);
+    if changed {
+        runtime.note_element_state_style_activity_with_old_state(
+            handle,
+            dom::ElementState::VALIDITY_STATES,
+            old_state,
+        );
+    }
+    rv.set_undefined();
+}
+
+pub(in crate::native_bridge) fn control_will_validate_getter_function<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, handle)) =
+        node_runtime_and_handle_from_object_or_detached(scope, args.this())
+    else {
+        rv.set_bool(false);
+        return;
+    };
+    let runtime = unsafe { &*runtime_ptr };
+    rv.set_bool(control_will_validate(runtime, handle));
+}
+
+pub(in crate::native_bridge) fn control_validity_getter_function<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, handle)) =
+        node_runtime_and_handle_from_object_or_detached(scope, args.this())
+    else {
+        rv.set_null();
+        return;
+    };
+    let validity = control_validity(scope, runtime_ptr, handle);
+    let object = build_validity_state_object(scope, validity);
+    rv.set(object.into());
+}
+
+pub(in crate::native_bridge) fn control_matches_validity_pseudo(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    handle: DomHandle,
+    selector: &str,
+) -> Option<bool> {
+    let selector = selector.trim();
+    let runtime = unsafe { &*runtime_ptr };
+    if matches!(selector, ":disabled" | ":enabled")
+        && is_form_associated_custom_element_handle(runtime, handle)
+    {
+        let disabled = form_control_is_effectively_disabled(runtime, handle);
+        return Some(if selector == ":disabled" {
+            disabled
+        } else {
+            !disabled
+        });
+    }
+    let user_validity = matches!(selector, ":user-valid" | ":user-invalid");
+    if user_validity {
+        if !runtime
+            .dom_host()
+            .node(handle)
+            .and_then(Node::as_element)
+            .is_some_and(Element::user_validity)
+            || !control_will_validate(runtime, handle)
+        {
+            return Some(false);
+        }
+        let valid = control_validity(scope, runtime_ptr, handle).valid();
+        return Some(valid == (selector == ":user-valid"));
+    }
+    if !matches!(selector, ":valid" | ":invalid") {
+        return None;
+    }
+    if runtime
+        .dom_host()
+        .node(handle)
+        .and_then(Node::as_element)
+        .is_some_and(|element| matches!(element.local_name(), "form" | "fieldset"))
+    {
+        let controls = form_control_elements(runtime, handle);
+        let valid = controls
+            .into_iter()
+            .all(|control| control_satisfies_constraints(scope, runtime_ptr, control));
+        return Some(if selector == ":valid" { valid } else { !valid });
+    }
+    let Some(element) = runtime.dom_host().node(handle).and_then(Node::as_element) else {
+        return Some(false);
+    };
+    if is_form_associated_custom_element_handle(runtime, handle) {
+        if !control_will_validate(runtime, handle) {
+            return Some(false);
+        }
+        let valid = control_validity(scope, runtime_ptr, handle).valid();
+        return Some(if selector == ":valid" { valid } else { !valid });
+    }
+    if !element_matches_validity_pseudo(runtime, handle, element) {
+        return Some(false);
+    }
+    let valid = control_is_readonly_barred_from_constraint_validation(element)
+        || control_validity(scope, runtime_ptr, handle).valid();
+    Some(if selector == ":valid" { valid } else { !valid })
+}
+
+pub(in crate::native_bridge) fn control_validation_message_getter_function<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Ok((runtime_ptr, handle)) =
+        node_runtime_and_handle_from_object_or_detached(scope, args.this())
+    else {
+        rv.set_empty_string();
+        return;
+    };
+    let message = control_validation_message(scope, runtime_ptr, handle);
+    if let Some(value) = v8_string(scope, &message) {
+        rv.set(value.into());
+    } else {
+        rv.set_empty_string();
+    }
+}
+
+fn build_validity_state_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    validity: ControlValidity,
+) -> v8::Local<'s, v8::Object> {
+    ValidityStateDeclaration::new(
+        validity.value_missing,
+        validity.type_mismatch,
+        validity.pattern_mismatch,
+        validity.too_long,
+        validity.too_short,
+        validity.range_underflow,
+        validity.range_overflow,
+        validity.step_mismatch,
+        validity.bad_input,
+        validity.custom_error,
+        validity.valid(),
+    )
+    .bind(scope)
+    .expect("ValidityState declaration should bind")
+}
+
+fn control_validation_message(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    handle: DomHandle,
+) -> String {
+    let will_validate = {
+        let runtime = unsafe { &*runtime_ptr };
+        control_will_validate(runtime, handle)
+    };
+    if !will_validate {
+        return String::new();
+    }
+    let is_form_associated_custom_element = {
+        let runtime = unsafe { &*runtime_ptr };
+        is_form_associated_custom_element_handle(runtime, handle)
+    };
+    if is_form_associated_custom_element {
+        return element_internals_validation_message_for_target_handle(scope, runtime_ptr, handle);
+    }
+    let runtime = unsafe { &*runtime_ptr };
+    let Some(element) = runtime.dom_host().node(handle).and_then(Node::as_element) else {
+        return String::new();
+    };
+    let validity = control_validity(scope, runtime_ptr, handle);
+    validity.validation_message(element.custom_validation_message())
+}
+
+fn control_satisfies_constraints(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    handle: DomHandle,
+) -> bool {
+    let will_validate = {
+        let runtime = unsafe { &*runtime_ptr };
+        control_will_validate(runtime, handle)
+    };
+    !will_validate || control_validity(scope, runtime_ptr, handle).valid()
+}
+
+fn control_validity(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    handle: DomHandle,
+) -> ControlValidity {
+    let is_form_associated_custom_element = {
+        let runtime = unsafe { &*runtime_ptr };
+        is_form_associated_custom_element_handle(runtime, handle)
+    };
+    if is_form_associated_custom_element {
+        return element_internals_validity_for_target_handle(scope, runtime_ptr, handle);
+    }
+    let runtime = unsafe { &*runtime_ptr };
+    let Some(element) = runtime.dom_host().node(handle).and_then(Node::as_element) else {
+        return ControlValidity::default();
+    };
+    let (too_long, too_short) = text_length_violations(runtime, handle, element);
+    let mut validity = ControlValidity {
+        value_missing: control_suffers_required_value_missing(runtime, handle, element),
+        type_mismatch: control_suffers_type_mismatch(runtime, handle, element),
+        pattern_mismatch: control_suffers_pattern_mismatch(scope, element),
+        too_long,
+        too_short,
+        bad_input: control_suffers_bad_input(runtime, handle, element),
+        custom_error: !element.custom_validation_message().is_empty(),
+        ..Default::default()
+    };
+    if element.is_html_input() || element.input_type().supports_value_as_number() {
+        apply_numeric_validity(element, &mut validity);
+    }
+    validity
+}
+
+fn control_suffers_bad_input(
+    _runtime: &PageScriptHost,
+    _handle: DomHandle,
+    element: &Element,
+) -> bool {
+    element.is_html_input()
+        && element.input_type() == InputType::Number
+        && element_type_supports_intrinsic_validation(element)
+        && element.input_bad_input()
+}
+
+fn control_will_validate(runtime: &PageScriptHost, handle: DomHandle) -> bool {
+    let Some(element) = runtime.dom_host().node(handle).and_then(Node::as_element) else {
+        return false;
+    };
+    if is_form_associated_custom_element_handle(runtime, handle) {
+        return element_internals_will_validate_for_handle(runtime, handle);
+    }
+    element_is_constraint_validation_candidate(runtime, handle, element)
+}
+
+fn control_suffers_required_value_missing(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    element: &Element,
+) -> bool {
+    if !element_type_supports_intrinsic_validation(element) {
+        return false;
+    }
+
+    if element.is_html_input() && element.input_type() == InputType::Radio {
+        return radio_group_suffers_required_value_missing(runtime, handle);
+    }
+
+    if !element.has_attribute("required")
+        || required_value_missing_is_suppressed_for_immutable_control(runtime, handle, element)
+    {
+        return false;
+    }
+
+    match element.local_name() {
+        "input" if element.input_type() == InputType::Checkbox => !element.checked(),
+        "input" => element.input_value().is_empty(),
+        "select" => select_suffers_required_value_missing(runtime, handle),
+        "textarea" => text_control_value(runtime, handle).is_empty(),
+        _ => false,
+    }
+}
+
+fn element_is_constraint_validation_candidate(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    element: &Element,
+) -> bool {
+    if form_control_is_effectively_disabled(runtime, handle) {
+        return false;
+    }
+    if control_has_datalist_ancestor(runtime, handle) {
+        return false;
+    }
+    if control_is_readonly_barred_from_constraint_validation(element) {
+        return false;
+    }
+    element_type_supports_intrinsic_validation_with_tree(runtime, handle, element)
+}
+
+fn element_matches_validity_pseudo(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    element: &Element,
+) -> bool {
+    if form_control_is_effectively_disabled(runtime, handle) {
+        return false;
+    }
+    if control_has_datalist_ancestor(runtime, handle) {
+        return false;
+    }
+    element_type_supports_intrinsic_validation_with_tree(runtime, handle, element)
+}
+
+fn element_type_supports_intrinsic_validation(element: &Element) -> bool {
+    let input_type = element.is_html_input().then(|| element.input_type());
+    form_control_type_supports_intrinsic_validation(element.local_name(), input_type, false)
+}
+
+fn element_type_supports_intrinsic_validation_with_tree(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    element: &Element,
+) -> bool {
+    let input_type = element.is_html_input().then(|| element.input_type());
+    form_control_type_supports_intrinsic_validation(
+        element.local_name(),
+        input_type,
+        runtime.dom_host().button_is_submit_button(handle),
+    )
+}
+
+fn control_is_readonly_barred_from_constraint_validation(element: &Element) -> bool {
+    if !element.has_attribute("readonly") {
+        return false;
+    }
+    element.is_html_textarea() || element.is_html_input()
+}
+
+fn required_value_missing_is_suppressed_for_immutable_control(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    element: &Element,
+) -> bool {
+    let immutable =
+        element.has_attribute("readonly") || form_control_is_effectively_disabled(runtime, handle);
+    immutable
+        && (element.is_html_textarea()
+            || (element.is_html_input() && element.input_type().supports_readonly()))
+}
+
+pub(crate) fn control_has_datalist_ancestor(runtime: &PageScriptHost, handle: DomHandle) -> bool {
+    runtime
+        .dom_host()
+        .form_control_has_datalist_ancestor(handle)
+}
+
+fn control_suffers_type_mismatch(
+    _runtime: &PageScriptHost,
+    _handle: DomHandle,
+    element: &Element,
+) -> bool {
+    if !element.is_html_input() || !element_type_supports_intrinsic_validation(element) {
+        return false;
+    }
+    input_type_value_mismatch(
+        element.input_type(),
+        element.input_value_str(),
+        element.has_attribute("multiple"),
+    )
+}
+
+fn control_suffers_pattern_mismatch(scope: &mut v8::PinScope<'_, '_>, element: &Element) -> bool {
+    if !element.is_html_input()
+        || !element_type_supports_intrinsic_validation(element)
+        || !element.input_type().supports_pattern()
+    {
+        return false;
+    }
+    let Some(pattern) = element.attribute("pattern") else {
+        return false;
+    };
+    let value = element.input_value_str();
+    if value.is_empty() {
+        return false;
+    }
+    let Some(pattern) = compile_html_pattern(scope, pattern) else {
+        return false;
+    };
+    if element.input_type() == InputType::Email && element.has_attribute("multiple") {
+        // Value sanitization already stripped ASCII whitespace from each address.
+        return value
+            .split(',')
+            .any(|part| pattern_mismatches_value(scope, &pattern, part));
+    }
+    pattern_mismatches_value(scope, &pattern, value)
+}
+
+pub(crate) fn v8_pattern_is_usable(scope: &mut v8::PinScope<'_, '_>, pattern: &str) -> Option<()> {
+    NativeRegExp::new(scope, pattern, RegExpCreationFlags::UNICODE_SETS).map(|_| ())
+}
+
+fn compile_html_pattern<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pattern: &str,
+) -> Option<NativeRegExp<'s>> {
+    // HTML validates the standalone source before anchoring it; invalid source
+    // must not become usable merely because the wrapper balances its groups.
+    v8_pattern_is_usable(scope, pattern)?;
+    let anchored_pattern = format!("^(?:{pattern})$");
+    NativeRegExp::new(scope, &anchored_pattern, RegExpCreationFlags::UNICODE_SETS)
+}
+
+fn pattern_mismatches_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    pattern: &NativeRegExp<'_>,
+    value: &str,
+) -> bool {
+    v8_string(scope, value)
+        .and_then(|subject| pattern.is_match(scope, subject))
+        .is_some_and(|matched| !matched)
+}
+
+fn text_length_violations(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    element: &Element,
+) -> (bool, bool) {
+    if !element.input_value_user_edited()
+        || !(element.is_html_textarea()
+            || (element.is_html_input() && element.input_type().supports_text_length_validation()))
+    {
+        return (false, false);
+    }
+    let max = element.attribute("maxlength");
+    let min = element.attribute("minlength");
+    if (min.is_none() && max.is_none())
+        || !element_is_constraint_validation_candidate(runtime, handle, element)
+    {
+        return (false, false);
+    }
+    let value = text_control_value(runtime, handle);
+    (
+        form_text_control_suffers_too_long(&value, max),
+        form_text_control_suffers_too_short(&value, min),
+    )
+}
+
+fn apply_numeric_validity(element: &Element, validity: &mut ControlValidity) {
+    let state = element.input_step_state();
+    let Some(value) = parse_input_numeric_value_for_type(state.input_type, state.value) else {
+        return;
+    };
+    validity.range_underflow = input_range_underflow(state.input_type, value, state.min, state.max);
+    validity.range_overflow = input_range_overflow(state.input_type, value, state.min, state.max);
+    if state.input_type == InputType::Number
+        && let Some(mismatch) =
+            number_step_mismatch(state.value, state.step, state.min, state.value_attribute)
+    {
+        validity.step_mismatch = mismatch;
+        return;
+    }
+    if let Some(step) = form_input_step(state.input_type, state.step) {
+        let base = form_input_step_base(state.input_type, state.min, state.value_attribute);
+        validity.step_mismatch = !number_aligns_to_step(value, base, step);
+    }
+}
+
+fn radio_group_suffers_required_value_missing(runtime: &PageScriptHost, handle: DomHandle) -> bool {
+    let dom = runtime.dom_host();
+    let mut required = false;
+    for member in dom.radio_group_members(handle) {
+        let Some(radio) = dom.dom().element(member) else {
+            continue;
+        };
+        if radio.checked() {
+            return false;
+        }
+        required |= radio.has_attribute("required");
+    }
+    required
+}
+
+fn select_suffers_required_value_missing(runtime: &PageScriptHost, handle: DomHandle) -> bool {
+    let selected_options = runtime.dom_host().select_selected_option_elements(handle);
+    if selected_options.is_empty() {
+        return true;
+    }
+
+    let placeholder = runtime
+        .dom_host()
+        .dom()
+        .select_placeholder_label_option(handle);
+    selected_options.len() == 1 && Some(selected_options[0]) == placeholder
+}
+
+pub(in crate::native_bridge) fn dispatch_invalid_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    runtime_ptr: *mut PageScriptHost,
+    handle: DomHandle,
+) {
+    if let Some(event) =
+        construct_simple_event_for_target(scope, runtime_ptr, handle, "invalid", false, true, false)
+    {
+        let _ = dispatch_public_event(scope, runtime_ptr, handle, event);
+    }
+}

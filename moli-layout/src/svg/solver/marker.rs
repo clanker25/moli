@@ -1,0 +1,130 @@
+use crate::{
+    LayoutPoint, LayoutSize, LayoutTransform2D,
+    svg::{SvgViewport, resolve_svg_length, svg_stroke_width},
+};
+use moli_svg::{
+    SvgAttributeState, SvgMarkerOrient, SvgMarkerVertex, SvgMarkerVertexKind, SvgPropertyId,
+    SvgValue,
+};
+use style::properties::LonghandId;
+
+use super::{SvgElement, SvgLayoutSource, clips_svg_overflow, svg_viewport_mapping};
+
+pub(super) struct MarkerLayout {
+    pub size: LayoutSize,
+    pub viewport: SvgViewport,
+    pub mapping: LayoutTransform2D,
+    pub clip: bool,
+    reference: LayoutPoint,
+    orientation: SvgMarkerOrient,
+    scale: f64,
+}
+
+impl MarkerLayout {
+    pub fn placement(&self, vertex: &SvgMarkerVertex) -> LayoutTransform2D {
+        let angle = match self.orientation {
+            SvgMarkerOrient::Angle(angle) => angle.degrees().to_radians(),
+            SvgMarkerOrient::AutoStartReverse if vertex.kind == SvgMarkerVertexKind::Start => {
+                vertex.angle + std::f64::consts::PI
+            }
+            SvgMarkerOrient::Auto | SvgMarkerOrient::AutoStartReverse => vertex.angle,
+        };
+        let (sin, cos) = angle.sin_cos();
+        let a = cos * self.scale;
+        let b = sin * self.scale;
+        let (x, y) = (f64::from(self.reference.x), f64::from(self.reference.y));
+        LayoutTransform2D::new([
+            a,
+            b,
+            -b,
+            a,
+            vertex.point.x - a * x + b * y,
+            vertex.point.y - b * x - a * y,
+        ])
+    }
+}
+
+pub(super) fn svg_marker_layout<S: SvgLayoutSource>(
+    reads: &S,
+    target: S::NodeId,
+    viewport: SvgViewport,
+    consumer: &style::properties::ComputedValues,
+) -> Option<MarkerLayout> {
+    let element = SvgElement::new(reads, target)
+        .filter(|element| element.descriptor().kind == moli_svg::SvgElementKind::Marker)?;
+    let definition_style = reads.svg_computed_values(target)?;
+    let scale = match element.attribute("markerUnits") {
+        Some("userSpaceOnUse") => 1.0,
+        None | Some("strokeWidth") => svg_stroke_width(consumer, viewport)?,
+        _ => return None,
+    };
+    let numeric = moli_css_parse::CssNumericContext {
+        font_size_px: Some(f64::from(
+            definition_style
+                .effective_zoom
+                .unzoom(definition_style.clone_font_size().computed_size().px()),
+        )),
+        ..Default::default()
+    };
+    let length = |property, basis, default| match element.base_value(property)? {
+        SvgAttributeState::Missing => Some(default),
+        SvgAttributeState::Valid(SvgValue::Length(length)) => {
+            resolve_svg_length(length.value, length.unit, basis, numeric)
+        }
+        _ => None,
+    };
+    let width = length(
+        SvgPropertyId::MarkerWidth,
+        viewport.percentage_basis("width"),
+        3.0,
+    )?;
+    let height = length(
+        SvgPropertyId::MarkerHeight,
+        viewport.percentage_basis("height"),
+        3.0,
+    )?;
+    if ![width, height, scale]
+        .into_iter()
+        .all(|value| value.is_finite() && value > 0.0)
+    {
+        return None;
+    }
+    let (space, mapping) = svg_viewport_mapping(reads, target, SvgViewport::new(width, height))?;
+    let reference = |property: SvgPropertyId, axis: &str| {
+        let basis = space.percentage_basis(axis);
+        match element.attribute(property.name().local_name).map(str::trim) {
+            Some("left" | "top") => Some(0.0),
+            Some("center") => Some(basis * 0.5),
+            Some("right" | "bottom") => Some(basis),
+            _ => length(property, basis, 0.0),
+        }
+    };
+    let reference = mapping.map_point(LayoutPoint::new(
+        reference(SvgPropertyId::RefX, "x")? as f32,
+        reference(SvgPropertyId::RefY, "y")? as f32,
+    ));
+    let orientation = match element.base_value(SvgPropertyId::Orient)? {
+        SvgAttributeState::Valid(SvgValue::Orient(value)) => value,
+        // Invalid orientations still paint the marker at the initial angle.
+        SvgAttributeState::Missing | SvgAttributeState::Invalid => {
+            SvgMarkerOrient::Angle(Default::default())
+        }
+        _ => return None,
+    };
+    let author_overflow = element.attribute("overflow").is_some()
+        || [LonghandId::OverflowX, LonghandId::OverflowY]
+            .into_iter()
+            .any(|property| {
+                reads.computed_style_overrides_presentation_attribute(&definition_style, property)
+            });
+    let clip = clips_svg_overflow(&definition_style) || !author_overflow;
+    Some(MarkerLayout {
+        size: LayoutSize::new(width as f32, height as f32),
+        viewport: space,
+        mapping,
+        clip,
+        reference,
+        orientation,
+        scale,
+    })
+}

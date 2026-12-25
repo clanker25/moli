@@ -1,0 +1,567 @@
+use crate::{
+    dom::native::Node,
+    {
+        document_runtime::DomHandle,
+        native_bridge::element::geometry::observable_used_grid_tracks,
+        style_engine::{
+            AnimationStyleContext, ComputedRenderedStyleFacts, StyleMapProperty,
+            StylesheetResourceSnapshot, StyloComputedStyleSnapshot,
+        },
+    },
+};
+use cssparser::{serialize_identifier, serialize_string};
+use moli_selector::html_directionality;
+use style::{
+    properties::{ComputedValues, PropertyId},
+    selector_parser::PseudoElement,
+    servo_arc::Arc as ServoArc,
+};
+
+use super::super::super::super::PageScriptHost;
+use super::super::ComputedStyleExportValues;
+use super::StyleMode;
+use super::observation::{ComputedStyleRead, StyleComputationContext, StyleObservation};
+use super::sizing::with_layout_snapshot;
+
+fn accessible_pseudo_text(style: Option<&ComputedValues>) -> String {
+    use style::{
+        computed_values::visibility::T as Visibility,
+        values::computed::{Content, ContentItem},
+    };
+    let Some(style) = style else {
+        return String::new();
+    };
+    if style.clone_display().is_none()
+        || style.clone_visibility() != Visibility::Visible
+        || crate::style_engine::hides_contents(style)
+    {
+        return String::new();
+    }
+    let Content::Items(content) = &style.get_counters().content else {
+        return String::new();
+    };
+    // A slash introduces an alternative for the entire content list, even
+    // when it is the empty string. Stylo has already resolved attr() here.
+    let (rendered, alternative) = content.items.split_at(content.alt_start);
+    let items = if alternative.is_empty() {
+        rendered
+    } else {
+        alternative
+    };
+    let mut text = String::new();
+    for item in items {
+        if let ContentItem::String(value) = item {
+            text.push_str(value);
+        }
+    }
+    text
+}
+
+#[derive(Clone, Copy)]
+struct StyleResolutionContext<'a> {
+    observation: &'a ComputedStyleRead<'a>,
+    sample: Option<&'a StyloComputedStyleSnapshot>,
+}
+
+impl StyleResolutionContext<'_> {
+    fn with_style<T>(
+        self,
+        handle: DomHandle,
+        read: impl FnOnce(&StyloComputedStyleSnapshot) -> Option<T>,
+    ) -> Option<T> {
+        if self.observation.handle == handle
+            && let Some(style) = self.sample
+        {
+            return read(style);
+        }
+        self.observation
+            .canonical_style_for(handle)
+            .as_ref()
+            .and_then(read)
+    }
+
+    fn sampled_values(self, handle: DomHandle) -> Option<ServoArc<ComputedValues>> {
+        Some(self.observation.value_style_for(handle)?.computed_values())
+    }
+}
+
+/// A document snapshot requests the same properties in order for every
+/// element. Keep unsupported names in place so column indices stay stable.
+#[cfg(any(feature = "devtools", test))]
+pub(in crate::native_bridge::element::styles) struct SnapshotProperties(
+    Vec<Option<StyleMapProperty>>,
+);
+
+#[cfg(any(feature = "devtools", test))]
+impl SnapshotProperties {
+    pub(in crate::native_bridge::element::styles) fn new(properties: &[String]) -> Self {
+        Self(
+            properties
+                .iter()
+                .map(|name| StyleMapProperty::computed(name))
+                .collect(),
+        )
+    }
+
+    pub(in crate::native_bridge::element::styles) fn empty_values(&self) -> Vec<String> {
+        vec![String::new(); self.0.len()]
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(in crate::native_bridge::element::styles) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .flatten()
+            .map(|property| property.name.as_str())
+    }
+
+    pub(in crate::native_bridge::element::styles) fn values_for(
+        &self,
+        read: &ComputedStyleRead<'_>,
+    ) -> Vec<String> {
+        if self.0.iter().all(Option::is_none) {
+            return self.empty_values();
+        }
+        read.with_style_sample(None, |read, style| {
+            self.0
+                .iter()
+                .map(|column| match column {
+                    Some(property) => read.serialize_property(&property.name, &property.id, style),
+                    None => String::new(),
+                })
+                .collect()
+        })
+    }
+}
+
+impl<'a> ComputedStyleRead<'a> {
+    pub(in crate::native_bridge) fn handle_for_animation(&self) -> DomHandle {
+        self.handle
+    }
+    pub(crate) fn new(runtime: &'a PageScriptHost, handle: DomHandle) -> Self {
+        StyleObservation::new_for_element(runtime, handle, None).read(handle)
+    }
+
+    pub(in crate::native_bridge::element::styles) fn new_with_context(
+        runtime: &'a PageScriptHost,
+        handle: DomHandle,
+        context: StyleComputationContext,
+    ) -> Self {
+        StyleObservation::new_for_element(runtime, handle, Some(context)).read(handle)
+    }
+
+    #[cfg(any(feature = "ace-protocol", test))]
+    pub(in crate::native_bridge::element) fn property(&self, property: &str) -> String {
+        let Some(property) = StyleMapProperty::computed(property) else {
+            return String::new();
+        };
+        self.property_by_id(&property.name, &property.id)
+    }
+
+    fn resolution_context(&self) -> StyleResolutionContext<'_> {
+        self.resolution_with_sample(self.stylo_style.as_ref())
+    }
+
+    fn resolution_with_sample<'s>(
+        &'s self,
+        sample: Option<&'s StyloComputedStyleSnapshot>,
+    ) -> StyleResolutionContext<'s> {
+        StyleResolutionContext {
+            observation: self,
+            sample,
+        }
+    }
+
+    pub(in crate::native_bridge::element) fn display(
+        &self,
+    ) -> style::values::specified::box_::Display {
+        self.computed_values().map_or_else(
+            || specified_values::default_display(self.runtime, self.handle),
+            |style| style.clone_display(),
+        )
+    }
+
+    pub(crate) fn rendered_style_facts(&self) -> Option<ComputedRenderedStyleFacts> {
+        Some(
+            StyloComputedStyleSnapshot::from_primary(self.computed_values()?)
+                .rendered_style_facts(),
+        )
+    }
+
+    /// Retain the before-change computed style without serializing every
+    /// potentially transitioned longhand for every element.
+    pub(in crate::native_bridge) fn style_snapshot(&self) -> Option<&StyloComputedStyleSnapshot> {
+        self.stylo_style.as_ref()
+    }
+
+    pub(in crate::native_bridge) fn project_animation_samples(
+        &self,
+        samples: &[crate::animation_model::EffectSample],
+    ) -> Option<StyloComputedStyleSnapshot> {
+        let base = self.style_snapshot()?.computed_values();
+        let parent = self
+            .runtime
+            .animation_parent_style(self.handle)
+            .map(|(handle, base)| {
+                self.animation_samples()
+                    .animation_style(self, handle, &base)
+            });
+        Some(self.project_animation_samples_from(
+            &base,
+            samples,
+            self.animation_samples().context(parent.as_ref()),
+        ))
+    }
+
+    pub(in crate::native_bridge) fn project_animation_samples_from(
+        &self,
+        base: &ServoArc<ComputedValues>,
+        samples: &[crate::animation_model::EffectSample],
+        style_context: AnimationStyleContext<'_>,
+    ) -> StyloComputedStyleSnapshot {
+        StyloComputedStyleSnapshot::from_primary(
+            self.runtime.project_animation_values(
+                self.context
+                    .resolved_read_document(self.runtime, self.handle),
+                self.handle,
+                base,
+                samples,
+                style_context,
+            ),
+        )
+    }
+
+    pub(in crate::native_bridge::element::styles) fn export_values(
+        &self,
+    ) -> ComputedStyleExportValues {
+        use style::{
+            computed_values::{flex_direction::T as FlexDirection, visibility::T as Visibility},
+            values::{computed::Float, generics::box_::BaselineShift},
+        };
+
+        // Preserve the distinction between canonical metadata (before
+        // blockification and animation) and the CSSOM sample for this read.
+        let base = self.style_snapshot();
+        let mut export = ComputedStyleExportValues {
+            original_display: base.map(StyloComputedStyleSnapshot::original_display),
+            own_visibility: base.is_some_and(StyloComputedStyleSnapshot::has_own_visibility_value),
+            hides_contents: base.is_some_and(StyloComputedStyleSnapshot::hides_contents),
+            ..Default::default()
+        };
+        self.with_style_sample(None, |read, sampled| {
+            if !computed_style_applies_with_observation(read.runtime, read.handle, Some(read)) {
+                return export;
+            }
+            let Some(sampled) = sampled else {
+                export.display = Some(specified_values::default_display(read.runtime, read.handle));
+                export.visibility = Some(Visibility::Visible);
+                return export;
+            };
+            let values = sampled.computed_values();
+            export.display = Some(values.clone_display());
+            export.visibility = Some(values.clone_visibility());
+            if let BaselineShift::Keyword(keyword) = values.clone_baseline_shift() {
+                export.baseline_shift = Some(keyword);
+            }
+            export.positioned = values.clone_position().is_absolutely_positioned();
+            export.floated = values.clone_float() != Float::None;
+            export.flex_column = matches!(
+                values.clone_flex_direction(),
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            );
+            export
+        })
+    }
+
+    pub(crate) fn computed_values(&self) -> Option<ServoArc<ComputedValues>> {
+        self.sampled_values.clone().or_else(|| {
+            self.stylo_style
+                .as_ref()
+                .map(StyloComputedStyleSnapshot::computed_values)
+        })
+    }
+
+    pub(crate) fn accessibility_style(
+        &self,
+    ) -> Option<moli_dom::accessibility::AccessibilityStyle> {
+        Some(
+            StyloComputedStyleSnapshot::from_primary(self.computed_values()?).accessibility_style(),
+        )
+    }
+
+    pub(crate) fn accessibility_style_with_generated_text(
+        self,
+    ) -> Option<(
+        moli_dom::accessibility::AccessibilityStyle,
+        moli_dom::accessibility::AccessibilityGeneratedText,
+    )> {
+        let (primary, before, after) = self.into_element_computed_values()?;
+        let style = StyloComputedStyleSnapshot::from_primary(primary).accessibility_style();
+        let text = moli_dom::accessibility::AccessibilityGeneratedText {
+            before: accessible_pseudo_text(before.as_deref()),
+            after: accessible_pseudo_text(after.as_deref()),
+        };
+        Some((style, text))
+    }
+
+    /// Transfers the observation's owned Stylo handles into the consumer.
+    /// The only reference-count increments happened when the canonical
+    /// `ElementStyles` crossed the renderer borrow boundary.
+    pub(crate) fn into_element_computed_values(
+        mut self,
+    ) -> Option<crate::style_engine::ElementComputedValues> {
+        let sampled = self.computed_values()?;
+        let (_, before, after) = self.stylo_style.take()?.into_element_computed_values();
+        let before = before.map(|style| self.sample_pseudo(style, &sampled));
+        let after = after.map(|style| self.sample_pseudo(style, &sampled));
+        Some((sampled, before, after))
+    }
+
+    /// Returns the typed resource manifest published with this read's exact
+    /// retained stylesheet world. No CSS text is serialized or reparsed.
+    pub(crate) fn stylesheet_resource_snapshot(&self) -> Option<StylesheetResourceSnapshot> {
+        let document = self.observation_inputs.source_document()?;
+        self.runtime
+            .stylesheet_resource_snapshot_for_document(document)
+    }
+
+    pub(in crate::native_bridge) fn animation_marker_style(
+        &self,
+    ) -> Option<ServoArc<ComputedValues>> {
+        use crate::style_engine::{MarkerStyleDecision, marker_style_decision};
+        let primary = self.style_snapshot()?.computed_values();
+        if !primary.clone_display().is_list_item() {
+            return None;
+        }
+        let marker = self.canonical_pseudo_values(&PseudoElement::Marker)?;
+        (marker_style_decision(&primary, &marker) != MarkerStyleDecision::Suppressed)
+            .then_some(marker)
+    }
+
+    fn canonical_pseudo_values(
+        &self,
+        pseudo_element: &PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.stylo_style.as_ref()?;
+        let read_document = self
+            .context
+            .resolved_read_document(self.runtime, self.handle);
+        self.runtime
+            .computed_pseudo_style_snapshot_from_current_observation(
+                self.handle,
+                pseudo_element,
+                read_document,
+            )
+            .map(|snapshot| snapshot.computed_values())
+    }
+
+    pub(crate) fn pseudo_computed_values(
+        &self,
+        pseudo_element: &PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        let values = self.canonical_pseudo_values(pseudo_element)?;
+        Some(match self.computed_values() {
+            Some(primary) => self.sample_pseudo(values, &primary),
+            None => values,
+        })
+    }
+
+    fn sample_pseudo(
+        &self,
+        pseudo: ServoArc<ComputedValues>,
+        primary: &ServoArc<ComputedValues>,
+    ) -> ServoArc<ComputedValues> {
+        if self.sampled_values.is_none() {
+            return pseudo;
+        }
+        let samples = if let Some(target) = pseudo.pseudo() {
+            crate::native_bridge::animation::sampling::sample_animation_values(
+                self.runtime,
+                self.handle,
+                Some(target),
+                self.sampled_at,
+                |owner| {
+                    let _read = ComputedStyleRead::new(self.runtime, owner);
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        self.runtime.project_animation_values(
+            self.context
+                .resolved_read_document(self.runtime, self.handle),
+            self.handle,
+            &pseudo,
+            &samples,
+            self.animation_samples().context(Some(primary)),
+        )
+    }
+
+    pub(in crate::native_bridge::element::styles) fn property_by_id(
+        &self,
+        property: &str,
+        id: &PropertyId,
+    ) -> String {
+        self.with_style_sample(None, |read, style| {
+            read.serialize_property(property, id, style)
+        })
+    }
+
+    /// Pair the animation sample with the read that produced it, including
+    /// any container measurements, before choosing a value representation.
+    fn with_style_sample<T>(
+        &self,
+        pseudo_element: Option<&PseudoElement>,
+        project: impl FnOnce(&Self, Option<&StyloComputedStyleSnapshot>) -> T,
+    ) -> T {
+        let sample = |read: &Self| match pseudo_element {
+            Some(pseudo) => read
+                .pseudo_computed_values(pseudo)
+                .map(StyloComputedStyleSnapshot::from_primary),
+            None => read.value_style_for(read.handle),
+        };
+        let style = sample(self);
+        // A pseudo can resolve container units from a custom property or
+        // inherit an already computed length from the primary animation.
+        if style.as_ref().is_some_and(|style| {
+            self.sample_uses_container_units(style)
+                || (pseudo_element.is_some()
+                    && self
+                        .value_style_for(self.handle)
+                        .as_ref()
+                        .is_some_and(|primary| self.sample_uses_container_units(primary)))
+        }) && let Some(read) = self.read_after_measuring_containers()
+        {
+            return project(&read, sample(&read).as_ref());
+        }
+        project(self, style.as_ref())
+    }
+
+    fn serialize_property(
+        &self,
+        property: &str,
+        id: &PropertyId,
+        style: Option<&StyloComputedStyleSnapshot>,
+    ) -> String {
+        computed_style_property_value_after_style_update(
+            property,
+            id,
+            self.resolution_with_sample(style),
+        )
+    }
+
+    pub(in crate::native_bridge) fn sample_uses_container_units(
+        &self,
+        style: &StyloComputedStyleSnapshot,
+    ) -> bool {
+        use style::computed_value_flags::ComputedValueFlags;
+        let values = style.computed_values();
+        values.flags.contains(
+            ComputedValueFlags::USES_CONTAINER_UNITS
+                | ComputedValueFlags::SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE,
+        ) && !self
+            .stylo_style
+            .as_ref()
+            .is_some_and(|base| ServoArc::ptr_eq(&values, &base.computed_values()))
+    }
+
+    pub(in crate::native_bridge) fn read_after_measuring_containers(&self) -> Option<Self> {
+        if !self.runtime.layout_policy().uses_real_layout()
+            || !self.runtime.dom_host().is_connected(self.handle)
+        {
+            return None;
+        }
+        let document = self.runtime.layout_document_for_source(self.handle)?;
+        if !self.runtime.layout_policy().is_realtime()
+            && self
+                .runtime
+                .with_latest_layout_tree_for_document(document, |_| ())
+                .is_some()
+        {
+            return None;
+        }
+        // A style read can sample before layout has measured the current
+        // container. Resolve that dependency at the author-facing boundary.
+        let _sample = self
+            .runtime
+            .common
+            .animation_clock
+            .enter_script_time(self.sampled_at);
+        self.runtime.ensure_observable_layout().ok()?;
+        Some(Self::new_with_context(
+            self.runtime,
+            self.handle,
+            self.context,
+        ))
+    }
+
+    pub(in crate::native_bridge::element::styles) fn custom_property_count(&self) -> usize {
+        self.with_style_sample(None, |_, style| {
+            style.map_or(0, StyloComputedStyleSnapshot::custom_property_count)
+        })
+    }
+
+    pub(in crate::native_bridge::element::styles) fn custom_property_names(
+        &self,
+    ) -> Vec<style::custom_properties::Name> {
+        self.with_style_sample(None, |_, style| {
+            style.map_or_else(Vec::new, StyloComputedStyleSnapshot::custom_property_names)
+        })
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(in crate::native_bridge::element::styles) fn properties(&self) -> Vec<(String, String)> {
+        self.with_style_sample(None, |read, style| {
+            let custom_names =
+                style.map_or_else(Vec::new, StyloComputedStyleSnapshot::custom_property_names);
+            super::super::computed_names::computed_properties_with_custom(custom_names)
+                .map(|(name, id)| {
+                    let value = read.serialize_property(&name, &id, style);
+                    (name.into_owned(), value)
+                })
+                .collect()
+        })
+    }
+}
+
+mod specified_values;
+mod typed_om;
+use self::specified_values::*;
+mod computed_properties;
+use self::computed_properties::*;
+fn flat_tree_element_parent(runtime: &PageScriptHost, handle: DomHandle) -> Option<DomHandle> {
+    if let Some(slot) = runtime.dom_host().assigned_slot_for_node(handle) {
+        return runtime
+            .dom_host()
+            .node(slot)
+            .is_some_and(Node::is_element)
+            .then_some(slot);
+    }
+    if runtime.dom_host().is_shadow_root(handle) {
+        return runtime.dom_host().shadow_root_host(handle);
+    }
+    let parent = runtime
+        .dom_host()
+        .node(handle)
+        .and_then(Node::parent_node)?;
+    if runtime.dom_host().is_shadow_root(parent) {
+        return runtime.dom_host().shadow_root_host(parent);
+    }
+    runtime
+        .dom_host()
+        .node(parent)
+        .is_some_and(Node::is_element)
+        .then_some(parent)
+}
+
+mod computed_values;
+use self::computed_values::*;
+mod cssom_accessors;
+pub(in crate::native_bridge::element::styles) use self::computed_values::style_property_value_for_pseudo_with_context;
+use self::cssom_accessors::*;
+pub(in crate::native_bridge::element::styles) use self::cssom_accessors::{
+    computed_style_applies, style_css_text_for_computed, style_property_count_with_context,
+    style_property_index_exists_with_context, style_property_name_at_with_context,
+    style_property_names_with_context, style_property_priority,
+};
+pub(crate) use self::specified_values::{css_animation_effect_keyframes, with_inline_longhand};

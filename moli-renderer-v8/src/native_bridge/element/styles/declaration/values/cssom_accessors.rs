@@ -1,0 +1,172 @@
+use super::*;
+
+pub(in crate::native_bridge::element::styles) fn style_property_priority(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    property: &str,
+) -> String {
+    if runtime
+        .element_inline_style_declaration_state(handle)
+        .is_some_and(|state| state.block.property_priority(property))
+    {
+        "important".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+pub(in crate::native_bridge::element::styles) fn style_css_text_for_computed(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+) -> String {
+    let _ = (runtime, handle);
+    String::new()
+}
+
+pub(in crate::native_bridge::element::styles) fn style_property_names_with_context(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    mode: StyleMode,
+    context: StyleComputationContext,
+) -> Vec<String> {
+    if mode == StyleMode::Computed {
+        return super::super::super::computed_names::computed_property_names(
+            runtime, handle, context,
+        );
+    }
+    runtime
+        .element_inline_style_declaration_state(handle)
+        .map_or_else(Vec::new, |state| {
+            (0..state.block.len())
+                .filter_map(|index| state.block.item(index))
+                .collect()
+        })
+}
+
+pub(in crate::native_bridge::element::styles) fn style_property_count_with_context(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    mode: StyleMode,
+    context: StyleComputationContext,
+) -> usize {
+    if mode == StyleMode::Computed {
+        return super::super::super::computed_names::computed_property_count(
+            runtime, handle, context,
+        );
+    }
+    runtime
+        .element_inline_style_declaration_state(handle)
+        .map_or(0, |state| state.block.len())
+}
+
+pub(in crate::native_bridge::element::styles) fn style_property_name_at_with_context(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    mode: StyleMode,
+    context: StyleComputationContext,
+    index: usize,
+) -> Option<String> {
+    if mode == StyleMode::Computed {
+        return super::super::super::computed_names::computed_property_name_at(
+            runtime, handle, context, index,
+        );
+    }
+    runtime
+        .element_inline_style_declaration_state(handle)
+        .and_then(|state| state.block.item(index))
+}
+
+pub(in crate::native_bridge::element::styles) fn style_property_index_exists_with_context(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    mode: StyleMode,
+    context: StyleComputationContext,
+    index: usize,
+) -> bool {
+    if mode != StyleMode::Computed {
+        return super::super::super::computed_names::computed_property_name_at(
+            runtime, handle, context, index,
+        )
+        .is_some();
+    }
+    index < style_property_count_with_context(runtime, handle, mode, context)
+}
+
+pub(in crate::native_bridge::element::styles) fn computed_style_applies(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+) -> bool {
+    computed_style_applies_with_observation(runtime, handle, None)
+}
+
+pub(super) fn computed_style_applies_with_observation(
+    runtime: &PageScriptHost,
+    handle: DomHandle,
+    observation: Option<&ComputedStyleRead<'_>>,
+) -> bool {
+    observation
+        .map_or_else(
+            || runtime.dom_host().containing_shadow_root(handle),
+            |observation| observation.containing_shadow_root(handle),
+        )
+        .is_none_or(|shadow_root| !runtime.shadow_root_is_disconnected_for_style(shadow_root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::style_world::connected_shadow_roots_for_test;
+    use super::format_css_px;
+    use crate::dom::native::{DomHost, NativeDom};
+    use crate::native_bridge::DomHandle;
+
+    fn test_host() -> DomHost {
+        DomHost::from_dom(NativeDom::new_html(
+            url::Url::parse("https://example.test/").expect("valid test url"),
+        ))
+    }
+
+    fn connect_for_test(host: &mut DomHost, parent: DomHandle, child: DomHandle) {
+        assert!(host.append_child_without_mutation_effects(parent, child));
+    }
+
+    #[test]
+    fn css_pixel_serialization_matches_blink_six_significant_digits() {
+        assert_eq!(format_css_px(33.328_125), "33.3281px");
+        assert_eq!(format_css_px(0.015_625), "0.015625px");
+        assert_eq!(format_css_px(999_999.0), "999999px");
+        assert_eq!(format_css_px(1_000_000.0), "1e+06px");
+    }
+
+    #[test]
+    fn connected_shadow_roots_for_document_excludes_child_document_roots() {
+        let mut host = test_host();
+        let document = host.document_handle();
+        let active_host = host.create_element("section");
+        connect_for_test(&mut host, document, active_host);
+        let active_root = host
+            .attach_shadow_root(active_host, "open")
+            .expect("active document host should accept shadow root");
+
+        let child_document = host.create_detached_html_document();
+        let child_host = host.create_parser_element_without_attributes_for_document(
+            child_document,
+            "article".to_owned(),
+            "http://www.w3.org/1999/xhtml".to_owned(),
+            None,
+        );
+        connect_for_test(&mut host, child_document, child_host);
+        let child_root = host
+            .attach_shadow_root(child_host, "open")
+            .expect("child document host should accept shadow root");
+        host.mark_subtree_connected_preserving_owner_document(child_document);
+
+        assert_eq!(
+            connected_shadow_roots_for_test(&host, document),
+            vec![active_root]
+        );
+        assert_eq!(
+            connected_shadow_roots_for_test(&host, child_document),
+            vec![child_root]
+        );
+    }
+}
